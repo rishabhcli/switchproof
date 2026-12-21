@@ -1,0 +1,45 @@
+import test from 'node:test'; import assert from 'node:assert/strict';
+import {execFile} from 'node:child_process'; import {promisify} from 'node:util'; import {fileURLToPath} from 'node:url';
+import {classify, checkStore, matcher, normalize, productLink, extensionHandle, VERSION} from '../check.mjs';
+const run = promisify(execFile);
+const CLI = fileURLToPath(new URL('../check.mjs', import.meta.url));
+
+// Synthetic storefront pages with the same structure as live Shopify themes.
+const loader = urls => `<script>(function() {\n  function asyncLoad() {\n    var urls = ${JSON.stringify(urls).replaceAll('/', '\\/')};\n  };\n})();</script>`;
+const head = '<script>Shopify.shop = "acme.myshopify.com";\nShopify.theme = {"name":"Dawn","id":1,"role":"main"};\n</script>';
+const page = ({legacy = true, embed = false, theme = false, links = ''} = {}) => `<html><head>${head}${loader(legacy ? ['https://cdn.acme-app.example.com/app.js?shop=acme.myshopify.com'] : [])}${embed ? '<script src="https://cdn.shopify.com/extensions/0199/acme-embed-12/assets/app.js"></script>' : ''}</head><body>${links}${theme ? '<script src="https://cdn.acme-app.example.com/app.js"></script>' : ''}</body></html>`;
+const cfg = {script: matcher(['cdn.acme-app.example.com/app.js']), embed: matcher(['acme-embed'])};
+const ok = html => ({http: 200, finalUrl: 'https://acme.example.com/', html});
+const respond = (body, status, url) => Object.defineProperty(new Response(body, {status, headers: {'content-type': 'text/html'}}), 'url', {value: url});
+
+test('Classifies script tag, app embed and theme code', () => {
+  assert.equal(classify(ok(page()), cfg).status, 'at-risk');
+  assert.equal(classify(ok(page({embed: true})), cfg).status, 'double');
+  assert.equal(classify(ok(page({theme: true})), cfg).status, 'theme-code');
+  assert.equal(classify(ok(page({legacy: false, embed: true})), cfg).status, 'migrated');
+  assert.equal(classify(ok(page({legacy: false})), cfg).status, 'absent');
+});
+test('Names pages it cannot read', () => {
+  assert.equal(classify({http: 200, finalUrl: 'https://acme.example.com/password', html: ''}, cfg).status, 'locked');
+  assert.equal(classify({http: 404, finalUrl: 'https://gone.myshopify.com/', html: '{"errors":"Not Found"}'}, cfg).status, 'unavailable');
+  assert.equal(classify({http: 403, finalUrl: 'https://acme.example.com/', html: ''}, cfg).status, 'blocked');
+  assert.match(classify(ok('<img src="https://cdn.shopify.com/s/files/1/a.jpg">'), cfg).reason, /headless/);
+});
+test('Reads a product page when asked', async () => {
+  const pages = {'https://acme.example.com/': page({links: '<a href="/products/tee">t</a>'}), 'https://acme.example.com/products/tee': page({theme: true})};
+  const r = await checkStore({url: 'https://acme.example.com/'}, {...cfg, page: 'product'}, {fetchImpl: async u => respond(pages[u] ?? '', pages[u] ? 200 : 404, u), retryDelay: 0});
+  assert.equal(r.status, 'theme-code'); assert.equal(r.checkedPage, '/products/tee');
+});
+test('Helpers: addresses, patterns, product links, extension handles', () => {
+  assert.equal(normalize('Acme.example.com/x').url, 'https://acme.example.com/');
+  assert.equal(normalize('localhost').ok, false);
+  assert.throws(() => matcher(['cdn.shopify.com']));
+  assert.equal(productLink('<a href="/collections/a/products/b">b</a>', 'https://acme.example.com/'), '/products/b');
+  assert.equal(extensionHandle('https://cdn.shopify.com/extensions/x/acme-embed-12/assets/app.js'), 'acme-embed');
+});
+test('Command line: version, help, bad options', async () => {
+  assert.equal((await run(process.execPath, [CLI, '--version'])).stdout.trim(), VERSION);
+  assert.match((await run(process.execPath, [CLI, '--help'])).stdout, /--page product/);
+  await assert.rejects(run(process.execPath, [CLI, 'a.example.com', '--scirpt', 'x']), e => /Unknown option --scirpt/.test(e.stderr) && e.code === 1);
+  await assert.rejects(run(process.execPath, [CLI, 'localhost']), e => /Not a public hostname/.test(e.stderr));
+});

@@ -1,0 +1,32 @@
+name: Wrong result or error
+description: A store got the wrong status, or SwitchProof stopped with an error.
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: SwitchProof version
+      description: Output of `node check.mjs --version` or `node switchproof.mjs --version`.
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node version and operating system
+      placeholder: Node 22.12, macOS 15
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command you ran
+      description: Remove anything private. A public demo store that shows the problem helps most.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What you got and what you expected
+    validations:
+      required: true
