@@ -19,6 +19,8 @@ Candidate values (pick the ones that belong to your app):
   --embed upseller-product-upsell
 ```
 
+A script tag created with `cache: true` loads from `cdn.shopify.com/proxy/<code>/your-host/...`, and the code is different on every store, so the suggestion is the address behind it. The same `--script` value matches cached and uncached tags.
+
 Pass yours for a verdict:
 
 ```sh

@@ -5,7 +5,7 @@
 // https://payhip.com/b/z1LVw
 const norm = x => String(x ?? '').replace(/\s+/g, ' ').trim();
 
-export const VERSION = '0.4.0';
+export const VERSION = '0.4.1';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SwitchProof/0.4';
 const RESERVED = /\.(local|internal|localhost|lan|home|arpa|test|invalid|example|onion)$/i;
 const HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -128,7 +128,7 @@ export function matcher(patterns = []) {
     }
     const low = p.trim().toLowerCase();
     if (low.length < 4) throw Error(`Pattern "${p}" is too short. Use a distinctive part of your script URL or extension handle.`);
-    if (/^(https?:)?\/*(www\.)?(cdn\.shopify\.com|shopify(\.com)?|myshopify\.com|cloudfront\.net|herokuapp\.com|amazonaws\.com|s3\.amazonaws\.com|jsdelivr\.net|cdn\.jsdelivr\.net|unpkg\.com|googleapis\.com|firebaseapp\.com|vercel\.app|netlify\.app|azureedge\.net|\.js|https?:\/\/|extensions|assets)\/?$/i.test(low)) throw Error(`Pattern "${p}" matches other apps. Use your own host, path or file name.`);
+    if (/^(https?:)?\/*(www\.)?(cdn\.shopify\.com(\/proxy)?|shopify(\.com)?|myshopify\.com|cloudfront\.net|herokuapp\.com|amazonaws\.com|s3\.amazonaws\.com|jsdelivr\.net|cdn\.jsdelivr\.net|unpkg\.com|googleapis\.com|firebaseapp\.com|vercel\.app|netlify\.app|azureedge\.net|\.js|https?:\/\/|extensions|assets)\/?$/i.test(low)) throw Error(`Pattern "${p}" matches other apps. Use your own host, path or file name.`);
     return s => s.toLowerCase().includes(low);
   });
   const fn = s => tests.some(t => t(s));
@@ -140,6 +140,13 @@ export function matcher(patterns = []) {
 const abs = u => u.replace(/\\\//g, '/').replace(/&amp;/g, '&').replace(/^\/\//, 'https://');
 const unique = list => [...new Set(list)];
 export const stripQuery = u => u.split(/[?#]/)[0];
+// A script tag created with cache: true loads from cdn.shopify.com/proxy/<code>/<vendor host>/<path>.
+// The code is different on every store, so matching and suggestions use the vendor address behind it.
+const PROXY = /^(?:https?:)?\/\/cdn\.shopify\.com\/proxy\/[0-9a-f]{32,128}\/(?=[a-z0-9-]+(?:\.[a-z0-9-]+)+\/)/i;
+export const viaProxy = u => typeof u === 'string' && PROXY.test(u);
+export const upstream = u => viaProxy(u) ? u.replace(PROXY, 'https://') : u;
+export const loaderLine = u => viaProxy(u) ? `${stripQuery(upstream(u))}  (cached by Shopify at cdn.shopify.com/proxy/...)` : stripQuery(u);
+export const scriptIdeas = loader => unique(loader.map(u => { try { const x = new URL(upstream(u)); return x.host + x.pathname; } catch { return null; } }).filter(Boolean));
 
 export function loaderUrls(html) {
   const out = [];
@@ -189,13 +196,14 @@ const pathOf = u => { try { return new URL(u).pathname; } catch { return '/'; } 
 export function evidence(page, cfg) {
   const info = shopInfo(page.html);
   const loader = loaderUrls(page.html);
-  const legacy = loader.filter(u => cfg.script(u));
+  const isLegacy = u => cfg.script(u) || cfg.script(upstream(u));
+  const legacy = loader.filter(isLegacy);
   const embed = [...appBlocks(page.html), ...extensionAssets(page.html)].filter(u => cfg.embed(u));
   const markers = (cfg.markers || []).filter(m => page.html.includes(m)).map(m => 'marker: ' + m);
   // Shopify's loader adds script tags at runtime, so in served HTML every matching <script src> is theme code.
   // Rendered HTML (the Context.dev fallback) also contains the copy the loader injected, so discount one per loader entry.
   const loaderSet = new Set(loader.map(stripQuery)), seen = new Map();
-  for (const u of scriptSourceList(page.html)) if (cfg.script(u) && !/cdn\.shopify\.com\/extensions\//.test(u)) seen.set(stripQuery(u), (seen.get(stripQuery(u)) || 0) + 1);
+  for (const u of scriptSourceList(page.html)) if (isLegacy(u) && !/cdn\.shopify\.com\/extensions\//.test(u)) seen.set(stripQuery(u), (seen.get(stripQuery(u)) || 0) + 1);
   const theme = [...seen].filter(([u, n]) => n - (page.rendered && loaderSet.has(u) ? 1 : 0) > 0).map(([u]) => u);
   return {info, loaderCount: loader.length, legacy: legacy.map(stripQuery), embed: [...embed, ...markers], themeCode: theme};
 }
@@ -485,15 +493,15 @@ async function main() {
     const html = (await Promise.all(pages.map(p => p.text))).join('\n');
     const loader = loaderUrls(html), blocks = appBlocks(html), assets = extensionAssets(html);
     const show = (t, l) => { console.log(`\n${t} (${l.length})`); for (const u of l) console.log('  ' + u); if (!l.length) console.log('  none'); };
-    show('Script tags in the legacy loader', loader.map(stripQuery));
+    show('Script tags in the legacy loader', loader.map(loaderLine));
     show('App embed and app block markers', blocks);
     show('Theme app extension assets', assets);
-    const scriptIdeas = [...new Set(loader.map(u => { try { const x = new URL(u); return x.host + x.pathname; } catch { return null; } }).filter(Boolean))];
+    const ideas = scriptIdeas(loader);
     const embedIdeas = [...new Set([...assets.map(extensionHandle), ...blocks.map(b => b.match(/^shopify:\/\/apps\/[^/]+\//)?.[0])].filter(Boolean))];
     console.log('\nCandidate values (pick the ones that belong to your app):');
-    for (const s of scriptIdeas) console.log(`  --script ${s}`);
+    for (const s of ideas) console.log(`  --script ${s}`);
     for (const e of embedIdeas) console.log(`  --embed ${e}`);
-    if (!scriptIdeas.length && !embedIdeas.length) console.log('  none on this page. Try --page product if your app only loads on product pages.');
+    if (!ideas.length && !embedIdeas.length) console.log('  none on this page. Try --page product if your app only loads on product pages.');
     console.log('\nRun again with --script and --embed for a verdict.');
     return;
   }

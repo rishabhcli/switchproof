@@ -1,6 +1,6 @@
 import test from 'node:test'; import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process'; import {promisify} from 'node:util'; import {fileURLToPath} from 'node:url';
-import {classify, checkStore, matcher, normalize, productLink, extensionHandle, VERSION} from '../check.mjs';
+import {classify, checkStore, matcher, normalize, productLink, extensionHandle, upstream, scriptIdeas, loaderUrls, VERSION} from '../check.mjs';
 const run = promisify(execFile);
 const CLI = fileURLToPath(new URL('../check.mjs', import.meta.url));
 
@@ -18,6 +18,15 @@ test('Classifies script tag, app embed and theme code', () => {
   assert.equal(classify(ok(page({theme: true})), cfg).status, 'theme-code');
   assert.equal(classify(ok(page({legacy: false, embed: true})), cfg).status, 'migrated');
   assert.equal(classify(ok(page({legacy: false})), cfg).status, 'absent');
+});
+test('Matches a script tag that Shopify caches, whatever the code in its address', () => {
+  const cached = code => `//cdn.shopify.com/proxy/${code}/cdn.acme-app.example.com/app.js?shop=acme.myshopify.com&sp-cache-control=cHVibGljLCBtYXgtYWdlPTkwMA`;
+  for (const code of ['2d340853ab78148a07ba6bacfd7f3800b662bae6364d21cccae656a6a1af5524', '1957117a0cebd9803de334e8db78f9ccfc40d7d5eb5fbb68a96f38ca6472c389']) {
+    const html = `<html><head>${head}${loader([cached(code)])}</head></html>`;
+    for (const p of ['cdn.acme-app.example.com/app.js', 'https://cdn.acme-app.example.com/app.js']) assert.equal(classify(ok(html), {...cfg, script: matcher([p])}).status, 'at-risk', p);
+    assert.deepEqual(scriptIdeas(loaderUrls(html)), ['cdn.acme-app.example.com/app.js']);
+  }
+  assert.equal(upstream('https://cdn.acme-app.example.com/app.js'), 'https://cdn.acme-app.example.com/app.js');
 });
 test('Names pages it cannot read', () => {
   assert.equal(classify({http: 200, finalUrl: 'https://acme.example.com/password', html: ''}, cfg).status, 'locked');
