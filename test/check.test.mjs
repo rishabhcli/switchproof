@@ -197,3 +197,67 @@ test('Use the real script attributes, including minified HTML, and ignore exampl
   assert.deepEqual(nested.themeCode, []);
   assert.equal(check(`<div class=shopify-app-block><section id='shopify-section-footer'>${active}</section>`).status, 'theme-code');
 });
+
+// Fictional storefronts. Browser-visible links, inline loaders and Shopify block
+// comments must not be confused with markup pasted into an attribute or example.
+test('Read only real product links, including unquoted and entity-encoded hrefs', () => {
+  const origin = 'https://store.example/';
+  const valid = '<a href="/products/shirt">Shirt</a>';
+  for (const decoy of [
+    `<div title='copy href="/products/example"'></div>`,
+    `<a href="/pages/about" href="/products/duplicate">About</a>`,
+    '<span href="/products/not-a-link"></span>',
+    '<a data-href="/products/data" title=\'sample href="/products/demo"\'>',
+    '<a href="javascript:/products/no">no</a>',
+    '<a href="/products/stale.json">metadata</a>',
+    '<template><a href=/products/hidden></a></template>',
+    '<a href="https://another.example/products/other">Other</a>',
+  ]) assert.equal(productLink(decoy + valid, origin), '/products/shirt',decoy);
+  assert.equal(productLink('<A data-info="x > y" HREF=/fr-ca/collections/sale/products/mug?color=red>',origin),'/fr-ca/products/mug');
+  assert.equal(productLink('<area href="&#47;products&#x2f;hat#red">',origin),'/products/hat');
+  assert.equal(productLink('<a href=//store.example/products/item>',origin),'/products/item');
+  assert.equal(productLink('<a href=" /products/gift-card "><a href=/products/socks>',origin),'/products/socks');
+  assert.equal(productLink('<a href="/products/%7Bitem%7D">'+valid,origin),'/products/shirt');
+});
+
+test('A script tag loader is evidence only inside an executable inline script', () => {
+  const src='https://vendor.example/widget.js';
+  const body=`function asyncLoad(){var urls=["${src}"];}`;
+  const yes=`<script>${body}</script>`;
+  for (const decoy of [
+    `<pre>${body}</pre>`, `<div data-code='${body}'></div>`,
+    `<style>/* ${body} */</style>`, `<script src="/other.js">${body}</script>`,
+    `<script src="">${body}</script>`, `<script type="text/plain">${body}</script>`,
+    `<template>${yes}</template>`, `<!-- ${yes} -->`,
+  ]) {
+    assert.deepEqual(loaderUrls(decoy),[],decoy);
+    assert.deepEqual(loaderUrls(decoy+yes),[src],decoy);
+  }
+  assert.deepEqual(loaderUrls(`<script type="module">${body}</script>`),[src]);
+  assert.deepEqual(loaderUrls('<script>function asyncLoad(){</script><script>var urls=["'+src+'"];</script>'),[]);
+});
+
+test('App block markers are comments, never quoted examples in other tags', () => {
+  const block='<!-- BEGIN app block: shopify://apps/zen-cart/blocks/feature/123 -->';
+  const end='<!-- END app block -->';
+  const tag='<script src="https://vendor.example/widget.js"></script>';
+  const cfg={script:matcher(['vendor.example/widget.js']),embed:matcher(['zen-cart'])};
+  const status=html=>classify({http:200,html:`<script>Shopify.shop="store.myshopify.com";</script>${html}`},cfg).status;
+  assert.equal(status(`<div title='${block}'></div>${tag}<div title='${end}'></div>`),'theme-code');
+  assert.equal(status(`<div title='${block}${end}'></div>`),'absent');
+  assert.equal(status(`${block}<span data-doc='${end}'></span>${tag}${end}`),'migrated');
+  assert.equal(status(`${block}${end}`),'migrated');
+});
+
+test('Text inside iframe and legacy raw-text elements is not live storefront markup', () => {
+  const src='https://vendor.example/widget.js';
+  const cfg={script:matcher(['vendor.example/widget.js']),embed:matcher(['zen-cart'])};
+  const tag=`<script src="${src}"></script>`;
+  for(const name of ['iframe','xmp','noembed','noframes','textarea','title','noscript']){
+    const sample=`<${name}>${tag}<a href="/products/paste"></a></${name}>`;
+    const html=`<script>Shopify.shop="store.myshopify.com";</script>${sample}`;
+    assert.equal(classify({http:200,html},cfg).status,'absent',name);
+    assert.equal(classify({http:200,html:html+tag},cfg).status,'theme-code',name);
+    assert.equal(productLink(html+'<a href=/products/real>','https://store.example/'),'/products/real',name);
+  }
+});

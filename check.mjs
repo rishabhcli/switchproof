@@ -242,19 +242,22 @@ function executable(attrs) {
 function markup(html) {
   if (typeof html !== 'string') return html;
   const token = /<!--|<\/?[a-z]/gi;
-  const source = [], tags = [], scripts = [], divs = [];
+  const source = [], scripts = [], divs = [], links = [], inline = [], comments = [];
   let pos = 0, depth = 0, m;
-  const copy = (end, inert = false, raw = false) => {
+  const copy = (end, inert = false) => {
     if (pos === end) return;
-    const s = html.slice(pos, end), blank = inert || raw ? ' '.repeat(s.length) : '';
-    source.push(inert ? blank : s); tags.push(inert || raw ? blank : s); pos = end;
+    source.push(inert ? ' '.repeat(end - pos) : html.slice(pos, end)); pos = end;
   };
   while ((m = token.exec(html))) {
     if (m[0] === '<!--') {
       copy(m.index, depth > 0);
       const end = html.indexOf('-->', token.lastIndex);
       token.lastIndex = end < 0 ? html.length : end + 3;
-      const marker = /^<!--\s*(?:BEGIN|END) app block\b/.test(html.slice(m.index,token.lastIndex));
+      const marker = /^<!--\s*(BEGIN|END) app block\b/.exec(html.slice(m.index,token.lastIndex));
+      if (marker && !depth && end >= 0) {
+        const app = /^<!--\s*BEGIN app block:\s*(shopify:\/\/apps\/[^\s<>()]+)/.exec(html.slice(m.index,end))?.[1];
+        comments.push({index:m.index, kind:marker[1], app});
+      }
       copy(token.lastIndex, depth > 0 || !marker);
       continue;
     }
@@ -266,17 +269,20 @@ function markup(html) {
       copy(start, depth > 0);
       depth = close ? Math.max(0, depth - 1) : depth + 1;
       copy(end, true);
-    } else if (!close && ['script','style','textarea','title','noscript'].includes(name)) {
+    } else if (!close && ['script','style','textarea','title','noscript','iframe','xmp','noembed','noframes'].includes(name)) {
       copy(start, depth > 0);
       const stop = new RegExp('</'+name+'\\s*>','ig'); stop.lastIndex = end;
       const closing = stop.exec(html);
       const inert = depth > 0 || !['script','style'].includes(name) || (name === 'script' && !executable(attrs));
       if (!inert && name === 'script' && attrs.src?.trim()) scripts.push({index:start, src:decodeAttr(attrs.src.trim())});
+      // Browsers ignore fallback text in external scripts, even with an empty src.
+      if (!inert && name === 'script' && !('src' in attrs) && closing) inline.push(html.slice(end, closing.index));
       copy(end, inert);
-      copy(closing?.index ?? html.length, inert, true);
+      copy(closing?.index ?? html.length, inert);
       token.lastIndex = closing ? stop.lastIndex : html.length;
       copy(token.lastIndex, inert);
     } else if (!depth) {
+      if (!close && (name === 'a' || name === 'area') && attrs.href) links.push(attrs.href);
       const id = !close && attrs.id ? decodeAttr(attrs.id) : '';
       if (/^shopify-(?:block|section)-/.test(id)) divs.push({start, boundary:true});
       if (name === 'div') {
@@ -286,38 +292,38 @@ function markup(html) {
     }
   }
   copy(html.length, depth > 0);
-  return {source:source.join(''), tags:tags.join(''), scripts, divs};
+  return {source:source.join(''), scripts, divs, links, inline, comments};
 }
 
 // The HTML loader writes a JSON array, sometimes across several lines. Brackets
 // inside a URL are data. Never read into the next script or execute the source.
 export function loaderUrls(html) {
   const out = [];
-  const source = markup(html).source;
-  const start = /function\s+asyncLoad\s*\(\s*\)\s*\{(?:(?!<\/script\b)[\s\S]){0,600}?\b(?:var|let|const)\s+urls\s*=\s*\[/gi;
-  for (const m of source.matchAll(start)) {
-    const from = m.index + m[0].length - 1;
-    let quoted = false, depth = 1;
-    for (let i = from + 1; i < source.length; i++) {
-      const ch = source[i];
-      if (ch === '<' && /^<\/script\b/i.test(source.slice(i, i + 9))) break;
-      if (quoted && ch === '\\') { i++; continue; }
-      if (ch === '"') quoted = !quoted;
-      if (quoted) continue;
-      if (ch === '[') depth++;
-      if (ch === ']' && --depth === 0) {
-        try {
-          const urls = JSON.parse(source.slice(from, i + 1));
-          for (const url of urls) if (typeof url === 'string' && url) out.push(abs(url));
-        } catch {}
-        break;
+  const start = /function\s+asyncLoad\s*\(\s*\)\s*\{[\s\S]{0,600}?\b(?:var|let|const)\s+urls\s*=\s*\[/gi;
+  for (const source of markup(html).inline) {
+    for (const m of source.matchAll(start)) {
+      const from = m.index + m[0].length - 1;
+      let quoted = false, depth = 1;
+      for (let i = from + 1; i < source.length; i++) {
+        const ch = source[i];
+        if (quoted && ch === '\\') { i++; continue; }
+        if (ch === '"') quoted = !quoted;
+        if (quoted) continue;
+        if (ch === '[') depth++;
+        if (ch === ']' && --depth === 0) {
+          try {
+            const urls = JSON.parse(source.slice(from, i + 1));
+            for (const url of urls) if (typeof url === 'string' && url) out.push(abs(url));
+          } catch {}
+          break;
+        }
       }
     }
   }
   return unique(out);
 }
 export function appBlocks(html) {
-  return unique([...markup(html).tags.matchAll(/<!--\s*BEGIN app block:\s*(shopify:\/\/apps\/[^\s<>()]+)/g)].map(m => m[1]));
+  return unique(markup(html).comments.map(c => c.app).filter(Boolean));
 }
 export function extensionAssets(html) {
   return unique((markup(html).source.match(/(?:https?:)?(?:\/|\\\/){2}cdn\.shopify\.com(?:\/|\\\/)extensions(?:\/|\\\/)[^"'\s<>)\\]+(?:\\\/[^"'\s<>)\\]+)*/g) || []).map(abs).map(stripQuery));
@@ -351,15 +357,15 @@ export function appBlockRanges(input) {
   const live = markup(input);
   const ranges = [];
   let open = null;
-  for (const m of live.tags.matchAll(/<!--\s*(BEGIN|END) app block\b[^>]*-->/g)) {
-    if (m[1] === 'BEGIN') open = m.index;
-    else if (open !== null) { ranges.push([open, m.index]); open = null; }
+  for (const {index, kind} of live.comments) {
+    if (kind === 'BEGIN') open = index;
+    else if (open !== null) { ranges.push([open, index]); open = null; }
   }
   return [...ranges, ...appBlockDivs(live).map(d => [d.start, d.end])];
 }
 // The <div class="shopify-app-block"> wrappers alone, with the ID Shopify gave each one.
 export function appBlockDivs(input) {
-  const {tags, divs} = markup(input), blocks = [];
+  const {source, divs} = markup(input), blocks = [];
   // Stop an unclosed wrapper at the next Shopify section or block ID.
   let open = null, depth = 0;
   for (const d of divs) {
@@ -372,7 +378,7 @@ export function appBlockDivs(input) {
       blocks.push({...open, end:d.start}); open = null;
     }
   }
-  if (open) blocks.push({...open, end:tags.length});
+  if (open) blocks.push({...open, end:source.length});
   return blocks;
 }
 // What each app block wrapper loads (<script src>) and mentions (addresses in its markup and inline scripts), and its app when Shopify wrote one.
@@ -381,7 +387,7 @@ export function blockList(input) {
   const live = markup(input);
   const scripts = live.scripts.map(({index,src}) => [index, abs(src)]);
   return appBlockDivs(live).map(({id, start, end}) => {
-    const apps = appBlocks({source: '', tags: live.tags.slice(start, end)});
+    const apps = appBlocks({comments:live.comments.filter(c => c.index >= start && c.index < end)});
     const vendors = list => unique(list.map(stripQuery)).filter(u => !/^(?:https?:)?\/\/(?:[\w-]+\.)*(?:w3\.org|schema\.org|myshopify\.com)(?:\/|$)|\/cdn\/shop\/|cdn\.shopify\.com\/(?:s|shopifycloud)\//i.test(u));
     const loads = vendors(scripts.filter(([i]) => i >= start && i < end).map(([, u]) => u));
     const mentions = vendors((live.source.slice(start, end).match(ADDRESS) || []).map(abs)).filter(u => !loads.includes(u));
@@ -429,14 +435,17 @@ export function shopInfo(html) {
 // Keep the first gift card as a fallback for stores with no other product links.
 export function productLink(html, base) {
   let origin, gift = null; try { origin = new URL(base); } catch { return null; }
-  for (const m of markup(html).tags.matchAll(/\shref\s*=\s*["']((?:https?:)?(?:\/\/[^"'/\s]+)?(?:\/[a-z]{2}(?:-[a-z]{2,4})?)?(?:\/collections\/[^"'/?#\s]+)?\/products\/[^"'/?#.\s]+\/?)["'?#]/gi)) {
+  for (const raw of markup(html).links) {
     try {
-      const u = new URL(abs(m[1]), origin);
-      if (u.host !== origin.host) continue;
+      const href = decodeAttr(raw).trim();
+      if (!/^(?:https?:\/\/|\/)/i.test(href) || /[\\\t\n\r]/.test(href)) continue;
+      const u = new URL(href, origin);
+      if (u.host !== origin.host || u.username || u.password) continue;
+      if (!/^(?:\/[a-z]{2}(?:-[a-z]{2,4})?)?(?:\/collections\/[^/]+)?\/products\/[^/.]+\/?$/i.test(u.pathname)) continue;
       const path = u.pathname.replace(/\/collections\/[^/]+(?=\/products\/)/, '');
       const handle = decodeURIComponent(path.split('/').filter(Boolean).at(-1));
       // A template literal or Liquid placeholder is not a product link.
-      if (/[{}<>\/\\?#]/.test(handle)) continue;
+      if (/[{}<>\/\\?#\s]/.test(handle)) continue;
       if (/(?:^|[-_])gift[-_]?cards?(?:$|[-_])/i.test(handle)) { gift ??= path; continue; }
       return path;
     } catch {}
