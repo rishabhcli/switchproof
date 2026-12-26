@@ -407,22 +407,46 @@ export async function fetchWithRetry(url, io = {}) {
   }
 }
 
+// Storefronts can redirect a product to another merchant or back to the home page.
+// A verified shop ID also lets a regional storefront use its own hostname.
+function sameShop(home, other, base) {
+  const a = shopInfo(home.html).shop, b = shopInfo(other.html).shop;
+  if (a && b) return a === b;
+  return hostOf(other.finalUrl || base) === hostOf(base);
+}
+
+export async function readProduct(home, base, fetchOne) {
+  const skip = reason => ({note: `${reason}, so only the home page was checked.`});
+  let link = productLink(home.html, base);
+  if (!link) {
+    const all = await fetchOne(new URL('/collections/all', base).href);
+    const bad = unreadable(all);
+    if (bad) return skip(`No product link on the home page and /collections/all could not be read (${bad.reason})`);
+    if (!sameShop(home, all, base)) return skip('The collection opened a different store');
+    link = productLink(all.html, all.finalUrl || base);
+  }
+  if (!link) return skip('No product link was found on the home page or /collections/all');
+  const product = await fetchOne(new URL(link, base).href);
+  const bad = unreadable(product);
+  if (bad) return skip(`The product page ${link} could not be read (${bad.reason})`);
+  if (!sameShop(home, product, base)) return skip(`The product link ${link} opened a different store`);
+  const path = product.finalUrl ? pathOf(product.finalUrl) : link;
+  if (!/\/products\/[^/]+\/?$/i.test(path)) return skip(`The link ${link} did not open a product page`);
+  return {product, path};
+}
+
 export async function checkStore(target, cfg, io = {}) {
   const page = await fetchWithRetry(target.url, io);
   let result = classify(page, cfg);
-  if (cfg.page === 'product' && !unreadable(page)) {
-    const base = page.finalUrl || target.url;
-    let link = productLink(page.html, base);
-    if (!link) {
-      const all = await fetchWithRetry(new URL('/collections/all', base).href, io);
-      if (!unreadable(all)) link = productLink(all.html, all.finalUrl || base);
+  if (CHECKED.includes(result.status)) {
+    io.onCheckedPage?.(page);
+    if (cfg.page === 'product') {
+      const {product, path, note} = await readProduct(page, page.finalUrl || target.url, u => fetchWithRetry(u, io));
+      if (product) {
+        io.onCheckedPage?.(product);
+        result = {...classifyPages([page, product], cfg), checkedPage: path};
+      } else result.notes.push(note);
     }
-    if (link) {
-      const product = await fetchWithRetry(new URL(link, base).href, io);
-      const bad = unreadable(product);
-      if (!bad) result = {...classifyPages([page, product], cfg), checkedPage: link};
-      else result.notes = [...result.notes, `The product page ${link} could not be read (${bad.reason}), so only the home page was checked.`];
-    } else result.notes = [...result.notes, 'No product link was found on the home page or /collections/all, so only the home page was checked.'];
   }
   if (result.status === 'blocked' && cfg.contextKey && cfg.contextDisabled) result.notes = [...(result.notes || []), 'Context.dev fallback skipped: it was turned off earlier in this run.'];
   else if (result.status === 'blocked' && cfg.contextKey) {
@@ -543,8 +567,8 @@ async function main() {
   const cfg = {script: matcher(o.script), embed: matcher(o.embed), markers: [], page: o.page || 'home'};
   const discovery = cfg.script.empty && cfg.embed.empty;
   // Discovery reads the same pages as a verdict, then lists everything instead of only matches.
-  let pages = [];
-  const io = {retryDelay: 2000, fetchImpl: async (url, init) => { const res = await fetch(url, init); const copy = res.clone(); pages.push({url: res.url || url, text: copy.text()}); return res; }};
+  const pages = [];
+  const io = {retryDelay: 2000, onCheckedPage: discovery ? p => pages.push(p.html) : undefined};
   const r = await checkStore(target, cfg, io);
   if (o.json) { console.log(JSON.stringify({tool: 'SwitchProof check', version: VERSION, url: target.url, ...r, label: STATUS[r.status].label}, null, 2)); if (STATUS[r.status].group === 'other') process.exitCode = 2; return; }
   console.log(`${target.url}${r.http ? `  HTTP ${r.http}` : ''}${r.finalUrl && r.finalUrl !== target.url ? `  (ended at ${r.finalUrl})` : ''}`);
@@ -552,7 +576,8 @@ async function main() {
   if (r.checkedPage) console.log(`Product page: ${r.checkedPage}`);
   console.log(`Store ID: ${r.shop || 'not shown'}   Live theme: ${r.theme ? `${r.theme.name} (${r.theme.id})` : 'not shown'}`);
   if (discovery) {
-    const html = (await Promise.all(pages.map(p => p.text))).join('\n');
+    for (const note of r.notes || []) console.log('  ' + note);
+    const html = pages.join('\n');
     const loader = loaderUrls(html), blocks = appBlocks(html), assets = extensionAssets(html);
     const show = (t, l) => { console.log(`\n${t} (${l.length})`); for (const u of l) console.log('  ' + u); if (!l.length) console.log('  none'); };
     show('Script tags in the legacy loader', loader.map(loaderLine));

@@ -84,3 +84,33 @@ test('A product-only embed is found even when the gift card is listed first', as
   assert.equal(result.checkedPage, '/products/socks');
   assert.equal(result.status, 'double');
 });
+
+test('Product evidence must belong to the home store, even after a redirect', async () => {
+  const root = 'https://acme.example.com/', product = '/products/tee';
+  const home = page({links: `<a href="${product}">tee</a>`});
+  const own = page({embed: true});
+  const other = own.replace(/Shopify\.shop = "[^"]+"/, 'Shopify.shop = "unrelated.myshopify.com"');
+  const unknown = own.replace(/Shopify\.shop = "[^"]+";/, '');
+  for (const [html, destination, expected] of [
+    [other, root+'products/tee', false], [other, 'https://other.example.com/products/tee', false],
+    [unknown, 'https://other.example.com/products/tee', false], [own, root, false],
+    [own, 'https://de.example.com/de/products/tee', true], [unknown, root+'products/tee?variant=70', true],
+  ]) {
+    const accepted = [];
+    const fetchImpl = async url => url === root ? respond(home, 200, root) : respond(html, 200, destination);
+    const r = await checkStore({url: root}, {...cfg, page: 'product'}, {fetchImpl, onCheckedPage: p => accepted.push(p.finalUrl)});
+    assert.equal(r.status, expected ? 'double' : 'at-risk', destination);
+    assert.deepEqual(accepted, expected ? [root,destination] : [root]);
+    assert.equal(r.checkedPage, expected ? new URL(destination).pathname : undefined);
+    if (!expected) assert.match(r.notes.join(' '), /only the home page/i);
+  }
+});
+
+test('A collection on a different shop cannot supply a product link', async () => {
+  const root = 'https://acme.example.com/', requests = [];
+  const foreign = page({links:'<a href="/products/wrong">wrong</a>'}).replace(/Shopify\.shop = "[^"]+"/, 'Shopify.shop = "elsewhere.myshopify.com"');
+  const fetchImpl = async u => { requests.push(u); return respond(u === root ? page() : foreign, 200, u); };
+  const result = await checkStore({url: root}, {...cfg, page:'product'}, {fetchImpl});
+  assert.deepEqual(requests, [root,root+'collections/all']);
+  assert.equal(result.status, 'at-risk'); assert.match(result.notes.join(' '), /different store/i);
+});
