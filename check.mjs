@@ -221,17 +221,23 @@ export function shopInfo(html) {
   const shopify = Boolean(shop || theme || /Shopify\.routes|id="shopify-features"|\/cdn\/shop\/t\/\d+\/assets\/|\/cdn\/shop\/files\//.test(html));
   return {shop, theme, shopify};
 }
-// First product page linked from a storefront page, on the same host. Collection prefixes are dropped.
+// Prefer a regular product template. Gift cards often have their own template without the app.
+// Keep the first gift card as a fallback for stores with no other product links.
 export function productLink(html, base) {
-  let origin; try { origin = new URL(base); } catch { return null; }
+  let origin, gift = null; try { origin = new URL(base); } catch { return null; }
   for (const m of html.matchAll(/href\s*=\s*["']((?:https?:)?(?:\/\/[^"'/\s]+)?(?:\/[a-z]{2}(?:-[a-z]{2,4})?)?(?:\/collections\/[^"'/?#\s]+)?\/products\/[^"'/?#.\s]+)["'?#]/gi)) {
     try {
       const u = new URL(abs(m[1]), origin);
       if (u.host !== origin.host) continue;
-      return u.pathname.replace(/\/collections\/[^/]+(?=\/products\/)/, '');
+      const path = u.pathname.replace(/\/collections\/[^/]+(?=\/products\/)/, '');
+      const handle = decodeURIComponent(path.split('/').at(-1));
+      // A template literal or Liquid placeholder is not a product link.
+      if (/[{}<>]/.test(handle)) continue;
+      if (/(?:^|[-_])gift[-_]?cards?(?:$|[-_])/i.test(handle)) { gift ??= path; continue; }
+      return path;
     } catch {}
   }
-  return null;
+  return gift;
 }
 const CHALLENGE = /cf-chl-|challenge-platform|Just a moment\.\.\.|Your connection needs to be verified|captcha-delivery|px-captcha|Access to this page has been denied/i;
 const UNAVAILABLE = /<title>\s*Store unavailable\s*<\/title>|class="shop-404"|This store is currently unavailable|Sorry, this shop is currently unavailable|This shop is unavailable/i;

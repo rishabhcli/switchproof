@@ -39,7 +39,7 @@ When the store cannot be read, it says why: Unavailable (closed or paused store)
 
 Options:
 
-- `--page product` also reads one product page, found from the home page or `/collections/all`.
+- `--page product` also reads one product page, found from the home page or `/collections/all`. It skips template placeholders and prefers a regular product to a gift card.
 - `--path /collections/all` reads a fixed path instead of the home page.
 - `--json` prints the full result as JSON.
 - Exit codes: 0 checked, 1 usage or network error, 2 the store could not be read.

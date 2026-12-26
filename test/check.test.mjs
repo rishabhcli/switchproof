@@ -58,3 +58,29 @@ test('Command line: version, help, bad options', async () => {
   await assert.rejects(run(process.execPath, [CLI, 'a.example.com', '--scirpt', 'x']), e => /Unknown option --scirpt/.test(e.stderr) && e.code === 1);
   await assert.rejects(run(process.execPath, [CLI, 'localhost']), e => /Not a public hostname/.test(e.stderr));
 });
+
+test('Product checks ignore template placeholders and prefer merchandise to gift cards', () => {
+  const base = 'https://acme.example.com/';
+  const gifts = '<a href="/products/digital-gift-card">Voucher</a>';
+  const template = '<a href="/products/{{product.handle}}"></a><a href="/products/${handle}"></a><a href="/products/%7B%7Bitem%7D%7D"></a>';
+  const item = '<a href="/fr-ca/collections/sale/products/blue-tee?variant=3">Shirt</a>';
+  assert.equal(productLink(template, base), null);
+  assert.equal(productLink(gifts + template + item, base), '/fr-ca/products/blue-tee');
+  assert.equal(productLink(gifts + '<a href="https://elsewhere.example/products/tee">', base), '/products/digital-gift-card');
+  assert.equal(productLink('<a href="/products/gift-cardigan">' + item, base), '/products/gift-cardigan');
+  assert.equal(productLink('<a href="/products/%E5%B8%BD%E5%AD%90">', base), '/products/%E5%B8%BD%E5%AD%90');
+});
+
+test('A product-only embed is found even when the gift card is listed first', async () => {
+  const root = 'https://acme.example.com/';
+  const home = page({links: '<a href="/products/gift-card">Gift card</a><a href="/products/socks">Socks</a>'});
+  const requests = [];
+  const fetchImpl = async url => {
+    requests.push(url);
+    return respond(url === root ? home : page({embed: url === root + 'products/socks'}), 200, url);
+  };
+  const result = await checkStore({url: root}, {...cfg, page: 'product'}, {fetchImpl, retryDelay: 0});
+  assert.deepEqual(requests, [root, root + 'products/socks']);
+  assert.equal(result.checkedPage, '/products/socks');
+  assert.equal(result.status, 'double');
+});
