@@ -185,8 +185,32 @@ export function ownExtension(url, match) {
   const cut = url.indexOf('/assets/');
   return match(cut < 0 ? url : url.slice(0, cut + 8)) || Boolean(match.file?.(url));
 }
-export const scriptSourceList = html => [...html.matchAll(/<script\b[^>]*?\ssrc\s*=\s*["']([^"']+)["']/gi)].map(m => abs(m[1]));
+const SCRIPT_SRC = /<script\b[^>]*?\ssrc\s*=\s*["']([^"']+)["']/gi;
+export const scriptSourceList = html => [...html.matchAll(SCRIPT_SRC)].map(m => abs(m[1]));
 export const scriptSources = html => unique(scriptSourceList(html));
+// The parts of a page written by theme app extensions. Shopify puts each app block in a
+// <div class="shopify-block shopify-app-block"> or between BEGIN/END app block comments.
+// Returns [start, end) offsets.
+export function appBlockRanges(html) {
+  const ranges = [];
+  let open = null;
+  for (const m of html.matchAll(/<!--\s*(BEGIN|END) app block\b[^>]*-->/g)) {
+    if (m[1] === 'BEGIN') open = m.index;
+    else if (open !== null) { ranges.push([open, m.index]); open = null; }
+  }
+  const starts = [...html.matchAll(/<div\b[^>]*\bclass\s*=\s*["'][^"']*\bshopify-app-block\b[^"']*["'][^>]*>/gi)].map(m => [m.index, m.index + m[0].length]);
+  if (!starts.length) return ranges;
+  // Count divs without the ones inside inline scripts, styles, templates and comments. Offsets stay the same.
+  const plain = html.replace(/(<(script|style|template|textarea)\b[^>]*>)([\s\S]*?)(?=<\/\2\s*>)/gi, (m, tag, name, body) => tag + ' '.repeat(body.length)).replace(/<!--[\s\S]*?-->/g, m => ' '.repeat(m.length));
+  starts.forEach(([start, inner], i) => {
+    // App blocks are not nested, so an unclosed one ends at the next block or section at the latest.
+    const limit = Math.min(starts[i + 1]?.[0] ?? html.length, ...['id="shopify-section-', 'id="shopify-block-'].map(s => html.indexOf(s, inner)).filter(n => n > 0));
+    let depth = 1, end = limit;
+    for (const m of plain.slice(inner, limit).matchAll(/<(\/?)div\b[^>]*>/gi)) if ((depth += m[1] ? -1 : 1) === 0) { end = inner + m.index; break; }
+    ranges.push([start, end]);
+  });
+  return ranges;
+}
 export function shopInfo(html) {
   const shop = html.match(/Shopify\.shop\s*=\s*"([a-z0-9][a-z0-9-]*\.myshopify\.com)"/i)?.[1]?.toLowerCase() || null;
   let theme = null;
@@ -223,11 +247,18 @@ export function evidence(page, cfg) {
   const assets = extensionAssets(page.html);
   const embed = [...appBlocks(page.html).filter(u => cfg.embed(u)), ...assets.filter(u => ownExtension(u, cfg.embed))];
   const lookalikes = unique(assets.filter(u => cfg.embed(u) && !ownExtension(u, cfg.embed)).map(u => extensionHandle(u) || extensionName(u)));
+  // A copy of the script inside an app block comes from the vendor's own extension, not from the theme.
+  const ranges = appBlockRanges(page.html), inBlock = i => ranges.some(([a, b]) => i >= a && i < b), blockScripts = [], outside = [];
+  for (const m of page.html.matchAll(SCRIPT_SRC)) {
+    const u = abs(m[1]);
+    if (isLegacy(u) && !/cdn\.shopify\.com\/extensions\//.test(u)) (inBlock(m.index) ? blockScripts : outside).push(stripQuery(u));
+  }
+  embed.push(...unique(blockScripts).map(u => `${u} (loaded by an app block)`));
   const markers = (cfg.markers || []).filter(m => page.html.includes(m)).map(m => 'marker: ' + m);
-  // Shopify's loader adds script tags at runtime, so in served HTML every matching <script src> is theme code.
+  // Shopify's loader adds script tags at runtime, so in served HTML every other matching <script src> is theme code.
   // Rendered HTML (the Context.dev fallback) also contains the copy the loader injected, so discount one per loader entry.
   const loaderSet = new Set(loader.map(stripQuery)), seen = new Map();
-  for (const u of scriptSourceList(page.html)) if (isLegacy(u) && !/cdn\.shopify\.com\/extensions\//.test(u)) seen.set(stripQuery(u), (seen.get(stripQuery(u)) || 0) + 1);
+  for (const u of outside) seen.set(u, (seen.get(u) || 0) + 1);
   const theme = [...seen].filter(([u, n]) => n - (page.rendered && loaderSet.has(u) ? 1 : 0) > 0).map(([u]) => u);
   return {info, loaderCount: loader.length, legacy: legacy.map(stripQuery), embed: [...embed, ...markers], themeCode: theme, lookalikes};
 }
