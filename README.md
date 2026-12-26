@@ -39,7 +39,8 @@ When the store cannot be read, it says why: Unavailable (closed or paused store)
 
 Options:
 
-- `--page product` also reads one product page, found from the home page or `/collections/all`. It skips template placeholders and prefers a regular product to a gift card.
+- `--page product` also reads one product page, found from the home page or `/collections/all`. SwitchProof skips template placeholders and prefers a regular product to a gift card. If a product redirects to another shop or back to the home page, only the home page counts.
+- A reference in a comment, template or JSON data block does not prove an extension is running. When that is the only match, check the page in a browser before removing a script tag.
 - `--path /collections/all` reads a fixed path instead of the home page.
 - `--json` prints the full result as JSON.
 - Exit codes: 0 checked, 1 usage or network error, 2 the store could not be read.

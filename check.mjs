@@ -127,6 +127,7 @@ export function matcher(patterns = []) {
       let rx; try { rx = new RegExp(re[1], [...new Set(re[2].replace(/[gy]/g, '') + 'i')].join('')); } catch (e) { throw Error(`Pattern ${p} is not a valid regular expression: ${e.message}`); }
       if (rx.test('https://cdn.shopify.com/s/files/1/0000/0001/t/1/assets/theme.js') || rx.test('https://cdn.shopify.com/shopifycloud/x.js')) throw Error(`Pattern ${p} also matches Shopify's own files. Make it more specific.`);
       const t = s => rx.test(s);
+      t.fullBlock = true;
       t.file = FILE.test(re[1].replaceAll('\\', '')) ? t : null;
       return t;
     }
@@ -135,12 +136,15 @@ export function matcher(patterns = []) {
     if (/^(https?:)?\/*(www\.)?(cdn\.shopify\.com(\/proxy)?|shopify(\.com)?|myshopify\.com|cloudfront\.net|herokuapp\.com|amazonaws\.com|s3\.amazonaws\.com|jsdelivr\.net|cdn\.jsdelivr\.net|unpkg\.com|googleapis\.com|firebaseapp\.com|vercel\.app|netlify\.app|azureedge\.net|\.js|https?:\/\/|extensions|assets)\/?$/i.test(low)) throw Error(`Pattern "${p}" matches other apps. Use your own host, path or file name.`);
     if (/-[0-9a-f]{40,64}$/.test(low)) throw Error(`Pattern "${p}" names one release of the extension, so it stops matching after the next one. Use the part before the version number: ${low.replace(/-[0-9a-f]{40,64}$/, '').replace(/-\d+(?:\.\d+)*$/, '')}`);
     const t = s => s.toLowerCase().includes(low);
+    t.fullBlock = low.includes('shopify://apps/') || low.includes('/blocks/');
     // A bare file name has to be the whole start of the file name, so powr.js is not found in pagefly-integration-powr.js.
     t.file = FILE.test(low) ? (low.includes('/') ? t : s => s.toLowerCase().includes('/' + low)) : null;
     return t;
   });
   const fn = s => tests.some(t => t(s));
   fn.file = s => tests.some(t => t.file && t.file(s));
+  // A different app may happen to use this same block filename.
+  fn.block = uri => tests.some(t => t(t.fullBlock ? uri : uri.split('/blocks/')[0] + '/'));
   fn.empty = !tests.length;
   return fn;
 }
@@ -157,18 +161,76 @@ export const upstream = u => viaProxy(u) ? u.replace(PROXY, 'https://') : u;
 export const loaderLine = u => viaProxy(u) ? `${stripQuery(upstream(u))}  (cached by Shopify at cdn.shopify.com/proxy/...)` : stripQuery(u);
 export const scriptIdeas = loader => unique(loader.map(u => { try { const x = new URL(upstream(u)); return x.host + x.pathname; } catch { return null; } }).filter(Boolean));
 
+// Keep source offsets for app blocks. Tags inside script strings, comments and inert
+// HTML are not storefront elements. Shopify's app block comments carry real evidence.
+// Source retains inline JavaScript for asyncLoad and URLs loaded dynamically by apps.
+function markup(html) {
+  if (typeof html !== 'string') return html;
+  const token = /<!--|<\/?template\b[^>]*>|<(script|style|textarea|title|noscript)\b[^>]*>/gi;
+  const source = [], tags = [];
+  let pos = 0, depth = 0, m;
+  const copy = (end, inert = false, raw = false) => {
+    const s = html.slice(pos, end), blank = inert || raw ? ' '.repeat(s.length) : '';
+    source.push(inert ? blank : s); tags.push(inert || raw ? blank : s); pos = end;
+  };
+  while ((m = token.exec(html))) {
+    copy(m.index, depth > 0);
+    if (m[0] === '<!--') {
+      const end = html.indexOf('-->', token.lastIndex);
+      token.lastIndex = end < 0 ? html.length : end + 3;
+      const marker = /^<!--\s*(?:BEGIN|END) app block\b/.test(html.slice(m.index,token.lastIndex));
+      copy(token.lastIndex, depth > 0 || !marker);
+    } else if (!m[1]) {
+      depth = m[0][1] === '/' ? Math.max(0, depth - 1) : depth + 1;
+      copy(token.lastIndex, true);
+    } else {
+      const name = m[1].toLowerCase();
+      const end = new RegExp('</'+name+'\\s*>','ig'); end.lastIndex = token.lastIndex;
+      const close = end.exec(html);
+      const inert = depth > 0 || !['script','style'].includes(name) ||
+        (name === 'script' && /\stype\s*=\s*["']?(?:application\/(?:ld\+)?json|text\/(?:template|html|x-[\w-]+-template))\b/i.test(m[0]));
+      copy(token.lastIndex, inert);
+      copy(close?.index ?? html.length, inert, true);
+      token.lastIndex = close ? end.lastIndex : html.length;
+      copy(token.lastIndex, inert);
+    }
+  }
+  copy(html.length, depth > 0);
+  return {source:source.join(''), tags:tags.join('')};
+}
+
+// The HTML loader writes a JSON array, sometimes across several lines. Brackets
+// inside a URL are data. Never read into the next script or execute the source.
 export function loaderUrls(html) {
   const out = [];
-  for (const m of html.matchAll(/function asyncLoad\(\)\s*\{[\s\S]{0,600}?var\s+urls\s*=\s*(\[[^\r\n]*?\])\s*;/g)) {
-    try { const v = JSON.parse(m[1]); if (Array.isArray(v)) out.push(...v.filter(x => typeof x === 'string').map(abs)); } catch {}
+  const source = markup(html).source;
+  const start = /function\s+asyncLoad\s*\(\s*\)\s*\{(?:(?!<\/script\b)[\s\S]){0,600}?\b(?:var|let|const)\s+urls\s*=\s*\[/gi;
+  for (const m of source.matchAll(start)) {
+    const from = m.index + m[0].length - 1;
+    let quoted = false, depth = 1;
+    for (let i = from + 1; i < source.length; i++) {
+      const ch = source[i];
+      if (ch === '<' && /^<\/script\b/i.test(source.slice(i, i + 9))) break;
+      if (quoted && ch === '\\') { i++; continue; }
+      if (ch === '"') quoted = !quoted;
+      if (quoted) continue;
+      if (ch === '[') depth++;
+      if (ch === ']' && --depth === 0) {
+        try {
+          const urls = JSON.parse(source.slice(from, i + 1));
+          for (const url of urls) if (typeof url === 'string' && url) out.push(abs(url));
+        } catch {}
+        break;
+      }
+    }
   }
   return unique(out);
 }
 export function appBlocks(html) {
-  return unique([...html.matchAll(/BEGIN app block:\s*(shopify:\/\/apps\/[^\s<>()]+)/g)].map(m => m[1]));
+  return unique([...markup(html).tags.matchAll(/<!--\s*BEGIN app block:\s*(shopify:\/\/apps\/[^\s<>()]+)/g)].map(m => m[1]));
 }
 export function extensionAssets(html) {
-  return unique((html.match(/(?:https?:)?(?:\/|\\\/){2}cdn\.shopify\.com(?:\/|\\\/)extensions(?:\/|\\\/)[^"'\s<>)\\]+(?:\\\/[^"'\s<>)\\]+)*/g) || []).map(abs).map(stripQuery));
+  return unique((markup(html).source.match(/(?:https?:)?(?:\/|\\\/){2}cdn\.shopify\.com(?:\/|\\\/)extensions(?:\/|\\\/)[^"'\s<>)\\]+(?:\\\/[^"'\s<>)\\]+)*/g) || []).map(abs).map(stripQuery));
 }
 // Extension assets load from .../extensions/<release id>/<handle>-<version>[-<64 hex characters>]/assets/...
 // The ID, the version and the hex part all change with every release, so only the handle can be a pattern.
@@ -186,25 +248,37 @@ export function ownExtension(url, match) {
   return match(cut < 0 ? url : url.slice(0, cut + 8)) || Boolean(match.file?.(url));
 }
 const SCRIPT_SRC = /<script\b[^>]*?\ssrc\s*=\s*["']([^"']+)["']/gi;
-export const scriptSourceList = html => [...html.matchAll(SCRIPT_SRC)].map(m => abs(m[1]));
+// Keep one entry per source element. Rendered pages can contain both a loader
+// injection and a theme copy of the exact same URL.
+export function scriptPlacements(input) {
+  const live = markup(input), ranges = appBlockRanges(live);
+  return [...live.tags.matchAll(SCRIPT_SRC)].map(m => ({
+    url: abs(m[1]), inBlock: ranges.some(([a,b]) => m.index >= a && m.index < b),
+  }));
+}
+export const scriptSourceList = html => scriptPlacements(html).map(s => s.url);
 export const scriptSources = html => unique(scriptSourceList(html));
 // The parts of a page written by theme app extensions. Shopify puts each app block in a
 // <div class="shopify-block shopify-app-block"> or between BEGIN/END app block comments.
 // Returns [start, end) offsets.
-export function appBlockRanges(html) {
+export function appBlockRanges(input) {
+  const html = markup(input).tags;
   const ranges = [];
   let open = null;
   for (const m of html.matchAll(/<!--\s*(BEGIN|END) app block\b[^>]*-->/g)) {
     if (m[1] === 'BEGIN') open = m.index;
     else if (open !== null) { ranges.push([open, m.index]); open = null; }
   }
-  const starts = [...html.matchAll(/<div\b[^>]*\bclass\s*=\s*["'][^"']*\bshopify-app-block\b[^"']*["'][^>]*>/gi)].map(m => [m.index, m.index + m[0].length]);
+  const starts = [];
+  for (const m of html.matchAll(/<div\b[^>]*>/gi)) {
+    const cls = m[0].match(/\sclass\s*=\s*(["'])([\s\S]*?)\1/i)?.[2];
+    if (cls && cls.split(/\s+/).includes('shopify-app-block')) starts.push([m.index, m.index + m[0].length]);
+  }
   if (!starts.length) return ranges;
-  // Count divs without the ones inside inline scripts, styles, templates and comments. Offsets stay the same.
-  const plain = html.replace(/(<(script|style|template|textarea)\b[^>]*>)([\s\S]*?)(?=<\/\2\s*>)/gi, (m, tag, name, body) => tag + ' '.repeat(body.length)).replace(/<!--[\s\S]*?-->/g, m => ' '.repeat(m.length));
+  const plain = html.replace(/<!--[\s\S]*?-->/g, m => ' '.repeat(m.length));
   starts.forEach(([start, inner], i) => {
     // App blocks are not nested, so an unclosed one ends at the next block or section at the latest.
-    const limit = Math.min(starts[i + 1]?.[0] ?? html.length, ...['id="shopify-section-', 'id="shopify-block-'].map(s => html.indexOf(s, inner)).filter(n => n > 0));
+    const limit = Math.min(starts[i + 1]?.[0] ?? html.length, ...['id="shopify-section-', 'id="shopify-block-'].map(s => plain.indexOf(s, inner)).filter(n => n > 0));
     let depth = 1, end = limit;
     for (const m of plain.slice(inner, limit).matchAll(/<(\/?)div\b[^>]*>/gi)) if ((depth += m[1] ? -1 : 1) === 0) { end = inner + m.index; break; }
     ranges.push([start, end]);
@@ -212,7 +286,7 @@ export function appBlockRanges(html) {
   return ranges;
 }
 export function shopInfo(html) {
-  const shop = html.match(/Shopify\.shop\s*=\s*"([a-z0-9][a-z0-9-]*\.myshopify\.com)"/i)?.[1]?.toLowerCase() || null;
+  const shop = html.match(/Shopify\.shop\s*=\s*["']([a-z0-9][a-z0-9-]*\.myshopify\.com)["']/i)?.[1]?.toLowerCase() || null;
   let theme = null;
   const t = html.match(/Shopify\.theme\s*=\s*(\{[^\n]*?\});/);
   if (t) { try { const o = JSON.parse(t[1]); theme = {name: String(o.name ?? ''), id: o.id ?? null, role: o.role ?? null, schema: o.schema_name ?? null}; } catch {} }
@@ -225,14 +299,14 @@ export function shopInfo(html) {
 // Keep the first gift card as a fallback for stores with no other product links.
 export function productLink(html, base) {
   let origin, gift = null; try { origin = new URL(base); } catch { return null; }
-  for (const m of html.matchAll(/href\s*=\s*["']((?:https?:)?(?:\/\/[^"'/\s]+)?(?:\/[a-z]{2}(?:-[a-z]{2,4})?)?(?:\/collections\/[^"'/?#\s]+)?\/products\/[^"'/?#.\s]+)["'?#]/gi)) {
+  for (const m of markup(html).tags.matchAll(/\shref\s*=\s*["']((?:https?:)?(?:\/\/[^"'/\s]+)?(?:\/[a-z]{2}(?:-[a-z]{2,4})?)?(?:\/collections\/[^"'/?#\s]+)?\/products\/[^"'/?#.\s]+\/?)["'?#]/gi)) {
     try {
       const u = new URL(abs(m[1]), origin);
       if (u.host !== origin.host) continue;
       const path = u.pathname.replace(/\/collections\/[^/]+(?=\/products\/)/, '');
-      const handle = decodeURIComponent(path.split('/').at(-1));
+      const handle = decodeURIComponent(path.split('/').filter(Boolean).at(-1));
       // A template literal or Liquid placeholder is not a product link.
-      if (/[{}<>]/.test(handle)) continue;
+      if (/[{}<>\/\\?#]/.test(handle)) continue;
       if (/(?:^|[-_])gift[-_]?cards?(?:$|[-_])/i.test(handle)) { gift ??= path; continue; }
       return path;
     } catch {}
@@ -247,26 +321,30 @@ const pathOf = u => { try { return new URL(u).pathname; } catch { return '/'; } 
 // Collects the evidence on one storefront page.
 export function evidence(page, cfg) {
   const info = shopInfo(page.html);
-  const loader = loaderUrls(page.html);
+  const live = markup(page.html);
+  const loader = loaderUrls(live);
   const isLegacy = u => cfg.script(u) || cfg.script(upstream(u));
   const legacy = loader.filter(isLegacy);
-  const assets = extensionAssets(page.html);
-  const embed = [...appBlocks(page.html).filter(u => cfg.embed(u)), ...assets.filter(u => ownExtension(u, cfg.embed))];
+  const assets = extensionAssets(live);
+  const embed = [...appBlocks(live).filter(u => cfg.embed.block ? cfg.embed.block(u) : cfg.embed(u)), ...assets.filter(u => ownExtension(u, cfg.embed))];
   const lookalikes = unique(assets.filter(u => cfg.embed(u) && !ownExtension(u, cfg.embed)).map(u => extensionHandle(u) || extensionName(u)));
   // A copy of the script inside an app block comes from the vendor's own extension, not from the theme.
-  const ranges = appBlockRanges(page.html), inBlock = i => ranges.some(([a, b]) => i >= a && i < b), blockScripts = [], outside = [];
-  for (const m of page.html.matchAll(SCRIPT_SRC)) {
-    const u = abs(m[1]);
-    if (isLegacy(u) && !/cdn\.shopify\.com\/extensions\//.test(u)) (inBlock(m.index) ? blockScripts : outside).push(stripQuery(u));
+  const blockScripts = [], outside = [];
+  for (const {url: u, inBlock} of scriptPlacements(live)) {
+    if (isLegacy(u) && !/cdn\.shopify\.com\/extensions\//.test(u)) (inBlock ? blockScripts : outside).push(stripQuery(u));
   }
   embed.push(...unique(blockScripts).map(u => `${u} (loaded by an app block)`));
-  const markers = (cfg.markers || []).filter(m => page.html.includes(m)).map(m => 'marker: ' + m);
+  // Inert references can be useful leads for a manual check. A template may be
+  // inserted later by JavaScript, but its presence is not proof of a live embed.
+  const inertAsset = !embed.length && !cfg.embed.empty && live.source !== page.html &&
+    extensionAssets({source:page.html}).some(u => ownExtension(u, cfg.embed));
+  const markers = (cfg.markers || []).filter(m => live.source.includes(m)).map(m => 'marker: ' + m);
   // Shopify's loader adds script tags at runtime, so in served HTML every other matching <script src> is theme code.
   // Rendered HTML (the Context.dev fallback) also contains the copy the loader injected, so discount one per loader entry.
   const loaderSet = new Set(loader.map(stripQuery)), seen = new Map();
   for (const u of outside) seen.set(u, (seen.get(u) || 0) + 1);
   const theme = [...seen].filter(([u, n]) => n - (page.rendered && loaderSet.has(u) ? 1 : 0) > 0).map(([u]) => u);
-  return {info, loaderCount: loader.length, legacy: legacy.map(stripQuery), embed: [...embed, ...markers], themeCode: theme, lookalikes};
+  return {info, loaderCount: loader.length, legacy: legacy.map(stripQuery), embed: [...embed, ...markers], themeCode: theme, lookalikes, inertAsset};
 }
 
 // A page that cannot be read as a storefront gets its final status here; a readable page returns null.
@@ -298,6 +376,7 @@ export function decide(ev, cfg) {
   else status = 'absent';
   if (legacy.length > 1) notes.push(`${legacy.length} matching script tags.`);
   if (!embed.length && ev.lookalikes?.length) notes.push(`Not counted as your embed: files with your --embed pattern in their name, loaded by another extension (${ev.lookalikes.join(', ')}). If that extension is yours, use its handle as --embed.`);
+  if (!embed.length && ev.inertAsset) notes.push('An extension file matched only in a comment, template or data block. Check whether it loads in a browser before changing the script tag.');
   if (ev.loaderCount && !legacy.length && cfg.script.empty) notes.push('No --script pattern was given.');
   return {status, notes};
 }
@@ -316,7 +395,7 @@ export function classify(page, cfg) {
 // theme copy may only render on product templates.
 export function classifyPages(pages, cfg) {
   const evs = pages.map(p => evidence(p, cfg));
-  const merged = {info: {shop: evs.map(e => e.info.shop).find(Boolean) || null, theme: evs.map(e => e.info.theme).find(Boolean) || null}, loaderCount: Math.max(...evs.map(e => e.loaderCount)), legacy: unique(evs.flatMap(e => e.legacy)), embed: unique(evs.flatMap(e => e.embed)), themeCode: unique(evs.flatMap(e => e.themeCode)), lookalikes: unique(evs.flatMap(e => e.lookalikes))};
+  const merged = {info: {shop: evs.map(e => e.info.shop).find(Boolean) || null, theme: evs.map(e => e.info.theme).find(Boolean) || null}, loaderCount: Math.max(...evs.map(e => e.loaderCount)), legacy: unique(evs.flatMap(e => e.legacy)), embed: unique(evs.flatMap(e => e.embed)), themeCode: unique(evs.flatMap(e => e.themeCode)), lookalikes: unique(evs.flatMap(e => e.lookalikes)), inertAsset: evs.some(e => e.inertAsset)};
   const {status, notes} = decide(merged, cfg);
   return {...shape(pages.at(-1), merged, status, notes), ms: pages.reduce((s, p) => s + (p.ms || 0), 0), rendered: pages.some(p => p.rendered)};
 }

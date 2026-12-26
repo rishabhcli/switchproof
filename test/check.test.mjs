@@ -114,3 +114,48 @@ test('A collection on a different shop cannot supply a product link', async () =
   assert.deepEqual(requests, [root,root+'collections/all']);
   assert.equal(result.status, 'at-risk'); assert.match(result.notes.join(' '), /different store/i);
 });
+
+test('Only live storefront markup counts as a theme copy or embed', () => {
+  const ext = '<script src="https://cdn.shopify.com/extensions/id/sunny-embed-23/assets/app.js"></script>';
+  const tag = '<script src="https://sunny.example/widget.js"></script>';
+  const config = {script: matcher(['sunny.example/widget.js']), embed: matcher(['sunny-embed'])};
+  const insert = markup => classify(ok(page({legacy:false,links:markup})),config);
+  for (const markup of [`<!-- ${ext} -->`, `<!-- ${tag} -->`, `<textarea>${tag}</textarea>`,
+    `<template><template>${ext}</template>${tag}</template>`, `<noscript>${tag}</noscript>`,
+    `<script type="application/json">{"example":"${ext.replaceAll('"','\\"')}"}</script>`,
+    `<script>let html = '<script src="https://sunny.example/widget.js">';</script>`]) {
+    assert.equal(insert(markup).status, 'absent', markup);
+    assert.equal(insert(markup+ext).status, 'migrated', markup);
+    assert.equal(insert(markup+tag).status, 'theme-code', markup);
+  }
+  const data = '<script type="application/json">{"asset":"https://cdn.shopify.com/extensions/id/sunny-embed-23/assets/widget.js"}</script>';
+  const uncertain = insert(data);
+  assert.equal(uncertain.status,'absent'); assert.match(uncertain.notes.join(' '),/in a browser/);
+  assert.doesNotMatch(insert(data + ext).notes.join(' '),/in a browser/);
+  const block = '<!-- BEGIN app block: shopify://apps/sunny-embed/blocks/main/abc -->';
+  assert.equal(insert(block+'<!-- END app block -->').status,'migrated');
+  assert.equal(insert(`<template>${block}${tag}<!-- END app block --></template>`).status,'absent');
+  assert.equal(insert('<!-- BEGIN app block: shopify://apps/other/blocks/sunny-embed/xyz --><!-- END app block -->').status,'absent');
+  assert.equal(insert(`<div data-class="shopify-app-block">${tag}</div>`).status,'theme-code');
+  assert.equal(insert(`<div class="shopify-app-block-placeholder">${tag}</div>`).status,'theme-code');
+  assert.equal(insert(`<div class='shopify-block shopify-app-block'>${tag}</div>`).status,'migrated');
+});
+
+test('Loader parsing allows line breaks and stays in its own script', () => {
+  const url = 'https://sunny.example/widget.js?shop=test.myshopify.com';
+  const split = `<script>function asyncLoad ( ) {\n const urls = [\n "${url}"\n ]; }</script>`;
+  assert.deepEqual(loaderUrls(split),[url]);
+  assert.deepEqual(loaderUrls(loader([null, url, 2, url])),[url]);
+  assert.deepEqual(loaderUrls('<!-- '+loader([url])+' -->'),[]);
+  assert.deepEqual(loaderUrls(`<script>function asyncLoad() {}</script><script>var urls = ["${url}"];</script>`),[]);
+  assert.deepEqual(loaderUrls('<script>function asyncLoad() {var urls = [broken];}</script>'+split),[url]);
+  assert.deepEqual(loaderUrls(`<script>function asyncLoad(){var urls=["${url}&group=[];x"];}</script>`),[url+'&group=[];x']);
+});
+
+test('Product selection skips inert links and accepts a trailing slash', () => {
+  const base='https://acme.example.com/';
+  const decoy='<a href="/products/old">';
+  const html=`<!-- ${decoy} --><script>const fake = '${decoy}'</script><template>${decoy}</template><a data-href="/products/old"><a href='/products/live/?variant=3'>`;
+  assert.equal(productLink(html, base),'/products/live/');
+  assert.equal(productLink('<a href="/products/not%2Fa-handle"><a href="/products/good">',base),'/products/good');
+});
