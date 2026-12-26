@@ -12,6 +12,10 @@ const cfg = {script: matcher(['cdn.acme-app.example.com/app.js']), embed: matche
 const ok = html => ({http: 200, finalUrl: 'https://acme.example.com/', html});
 const respond = (body, status, url) => Object.defineProperty(new Response(body, {status, headers: {'content-type': 'text/html'}}), 'url', {value: url});
 
+test('A word in another app\'s file name is not your embed', () => {
+  const html = page().replace('</head>', '<script src="https://cdn.shopify.com/extensions/x/page-builder-9/assets/page-builder-integration-acme-embed.js"></script></head>');
+  const r = classify(ok(html), cfg); assert.equal(r.status, 'at-risk'); assert.match(r.notes.join(' '), /another extension \(page-builder\)/);
+});
 test('Classifies script tag, app embed and theme code', () => {
   assert.equal(classify(ok(page()), cfg).status, 'at-risk');
   assert.equal(classify(ok(page({embed: true})), cfg).status, 'double');
@@ -45,6 +49,8 @@ test('Helpers: addresses, patterns, product links, extension handles', () => {
   assert.throws(() => matcher(['cdn.shopify.com']));
   assert.equal(productLink('<a href="/collections/a/products/b">b</a>', 'https://acme.example.com/'), '/products/b');
   assert.equal(extensionHandle('https://cdn.shopify.com/extensions/x/acme-embed-12/assets/app.js'), 'acme-embed');
+  assert.equal(extensionHandle(`https://cdn.shopify.com/extensions/x/acme-embed-12-${'7fbfa44b'.repeat(8)}/assets/app.js`), 'acme-embed');
+  assert.equal(extensionHandle('https://cdn.shopify.com/extensions/x/v3.5.0/assets/app.js'), null);
 });
 test('Command line: version, help, bad options', async () => {
   assert.equal((await run(process.execPath, [CLI, '--version'])).stdout.trim(), VERSION);

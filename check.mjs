@@ -5,7 +5,7 @@
 // https://payhip.com/b/z1LVw
 const norm = x => String(x ?? '').replace(/\s+/g, ' ').trim();
 
-export const VERSION = '0.4.1';
+export const VERSION = '0.4.2';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SwitchProof/0.4';
 const RESERVED = /\.(local|internal|localhost|lan|home|arpa|test|invalid|example|onion)$/i;
 const HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -118,20 +118,29 @@ export function checkPath(p = '/') {
 }
 
 // ---------- patterns ----------
+// A pattern that names a file: it has a file extension or an assets/ path in it.
+const FILE = /\.(?:m?js|css|json|svg|png|webp)\b|\bassets\b/i;
 export function matcher(patterns = []) {
   const tests = patterns.filter(Boolean).map(p => {
     const re = /^\/(.+)\/([a-z]*)$/i.exec(p);
     if (re) {
-      let rx; try { rx = new RegExp(re[1], re[2].includes('i') ? re[2] : re[2] + 'i'); } catch (e) { throw Error(`Pattern ${p} is not a valid regular expression: ${e.message}`); }
+      let rx; try { rx = new RegExp(re[1], [...new Set(re[2].replace(/[gy]/g, '') + 'i')].join('')); } catch (e) { throw Error(`Pattern ${p} is not a valid regular expression: ${e.message}`); }
       if (rx.test('https://cdn.shopify.com/s/files/1/0000/0001/t/1/assets/theme.js') || rx.test('https://cdn.shopify.com/shopifycloud/x.js')) throw Error(`Pattern ${p} also matches Shopify's own files. Make it more specific.`);
-      return s => rx.test(s);
+      const t = s => rx.test(s);
+      t.file = FILE.test(re[1].replaceAll('\\', '')) ? t : null;
+      return t;
     }
     const low = p.trim().toLowerCase();
     if (low.length < 4) throw Error(`Pattern "${p}" is too short. Use a distinctive part of your script URL or extension handle.`);
     if (/^(https?:)?\/*(www\.)?(cdn\.shopify\.com(\/proxy)?|shopify(\.com)?|myshopify\.com|cloudfront\.net|herokuapp\.com|amazonaws\.com|s3\.amazonaws\.com|jsdelivr\.net|cdn\.jsdelivr\.net|unpkg\.com|googleapis\.com|firebaseapp\.com|vercel\.app|netlify\.app|azureedge\.net|\.js|https?:\/\/|extensions|assets)\/?$/i.test(low)) throw Error(`Pattern "${p}" matches other apps. Use your own host, path or file name.`);
-    return s => s.toLowerCase().includes(low);
+    if (/-[0-9a-f]{40,64}$/.test(low)) throw Error(`Pattern "${p}" names one release of the extension, so it stops matching after the next one. Use the part before the version number: ${low.replace(/-[0-9a-f]{40,64}$/, '').replace(/-\d+(?:\.\d+)*$/, '')}`);
+    const t = s => s.toLowerCase().includes(low);
+    // A bare file name has to be the whole start of the file name, so powr.js is not found in pagefly-integration-powr.js.
+    t.file = FILE.test(low) ? (low.includes('/') ? t : s => s.toLowerCase().includes('/' + low)) : null;
+    return t;
   });
   const fn = s => tests.some(t => t(s));
+  fn.file = s => tests.some(t => t.file && t.file(s));
   fn.empty = !tests.length;
   return fn;
 }
@@ -161,8 +170,21 @@ export function appBlocks(html) {
 export function extensionAssets(html) {
   return unique((html.match(/(?:https?:)?(?:\/|\\\/){2}cdn\.shopify\.com(?:\/|\\\/)extensions(?:\/|\\\/)[^"'\s<>)\\]+(?:\\\/[^"'\s<>)\\]+)*/g) || []).map(abs).map(stripQuery));
 }
-// The handle of a theme app extension asset: .../extensions/<uuid>/<handle>-<version>/assets/...
-export const extensionHandle = u => u.match(/\/extensions\/[^/]+\/(.+?)(?:-\d+)?\/assets\//)?.[1] || null;
+// Extension assets load from .../extensions/<release id>/<handle>-<version>[-<64 hex characters>]/assets/...
+// The ID, the version and the hex part all change with every release, so only the handle can be a pattern.
+export const extensionName = u => u.match(/\/extensions\/[^/]+\/([^/]+)/)?.[1].replace(/-[0-9a-f]{40,64}$/, '') || null;
+// null when the vendor names releases differently (v3.5.0, main-035f1f1): that name has no handle in it.
+export function extensionHandle(u) {
+  const handle = extensionName(u)?.match(/^(.+)-\d+(?:\.\d+)*$/)?.[1];
+  return handle && /[a-z]{2}/i.test(handle) && !/^20\d\d-\d\d/.test(handle) ? handle : null;
+}
+// An extension asset is the vendor's when the pattern matches the extension itself (its ID or handle), or names the file.
+// A word inside a file name is not enough: page builders ship files called after the apps they support
+// (pagefly-integration-powr.js), and counting those reported an embed that was not there.
+export function ownExtension(url, match) {
+  const cut = url.indexOf('/assets/');
+  return match(cut < 0 ? url : url.slice(0, cut + 8)) || Boolean(match.file?.(url));
+}
 export const scriptSourceList = html => [...html.matchAll(/<script\b[^>]*?\ssrc\s*=\s*["']([^"']+)["']/gi)].map(m => abs(m[1]));
 export const scriptSources = html => unique(scriptSourceList(html));
 export function shopInfo(html) {
@@ -198,14 +220,16 @@ export function evidence(page, cfg) {
   const loader = loaderUrls(page.html);
   const isLegacy = u => cfg.script(u) || cfg.script(upstream(u));
   const legacy = loader.filter(isLegacy);
-  const embed = [...appBlocks(page.html), ...extensionAssets(page.html)].filter(u => cfg.embed(u));
+  const assets = extensionAssets(page.html);
+  const embed = [...appBlocks(page.html).filter(u => cfg.embed(u)), ...assets.filter(u => ownExtension(u, cfg.embed))];
+  const lookalikes = unique(assets.filter(u => cfg.embed(u) && !ownExtension(u, cfg.embed)).map(u => extensionHandle(u) || extensionName(u)));
   const markers = (cfg.markers || []).filter(m => page.html.includes(m)).map(m => 'marker: ' + m);
   // Shopify's loader adds script tags at runtime, so in served HTML every matching <script src> is theme code.
   // Rendered HTML (the Context.dev fallback) also contains the copy the loader injected, so discount one per loader entry.
   const loaderSet = new Set(loader.map(stripQuery)), seen = new Map();
   for (const u of scriptSourceList(page.html)) if (isLegacy(u) && !/cdn\.shopify\.com\/extensions\//.test(u)) seen.set(stripQuery(u), (seen.get(stripQuery(u)) || 0) + 1);
   const theme = [...seen].filter(([u, n]) => n - (page.rendered && loaderSet.has(u) ? 1 : 0) > 0).map(([u]) => u);
-  return {info, loaderCount: loader.length, legacy: legacy.map(stripQuery), embed: [...embed, ...markers], themeCode: theme};
+  return {info, loaderCount: loader.length, legacy: legacy.map(stripQuery), embed: [...embed, ...markers], themeCode: theme, lookalikes};
 }
 
 // A page that cannot be read as a storefront gets its final status here; a readable page returns null.
@@ -236,6 +260,7 @@ export function decide(ev, cfg) {
   else if (theme.length) status = 'theme-code';
   else status = 'absent';
   if (legacy.length > 1) notes.push(`${legacy.length} matching script tags.`);
+  if (!embed.length && ev.lookalikes?.length) notes.push(`Not counted as your embed: files with your --embed pattern in their name, loaded by another extension (${ev.lookalikes.join(', ')}). If that extension is yours, use its handle as --embed.`);
   if (ev.loaderCount && !legacy.length && cfg.script.empty) notes.push('No --script pattern was given.');
   return {status, notes};
 }
@@ -254,7 +279,7 @@ export function classify(page, cfg) {
 // theme copy may only render on product templates.
 export function classifyPages(pages, cfg) {
   const evs = pages.map(p => evidence(p, cfg));
-  const merged = {info: {shop: evs.map(e => e.info.shop).find(Boolean) || null, theme: evs.map(e => e.info.theme).find(Boolean) || null}, loaderCount: Math.max(...evs.map(e => e.loaderCount)), legacy: unique(evs.flatMap(e => e.legacy)), embed: unique(evs.flatMap(e => e.embed)), themeCode: unique(evs.flatMap(e => e.themeCode))};
+  const merged = {info: {shop: evs.map(e => e.info.shop).find(Boolean) || null, theme: evs.map(e => e.info.theme).find(Boolean) || null}, loaderCount: Math.max(...evs.map(e => e.loaderCount)), legacy: unique(evs.flatMap(e => e.legacy)), embed: unique(evs.flatMap(e => e.embed)), themeCode: unique(evs.flatMap(e => e.themeCode)), lookalikes: unique(evs.flatMap(e => e.lookalikes))};
   const {status, notes} = decide(merged, cfg);
   return {...shape(pages.at(-1), merged, status, notes), ms: pages.reduce((s, p) => s + (p.ms || 0), 0), rendered: pages.some(p => p.rendered)};
 }
@@ -502,6 +527,8 @@ async function main() {
     for (const s of ideas) console.log(`  --script ${s}`);
     for (const e of embedIdeas) console.log(`  --embed ${e}`);
     if (!ideas.length && !embedIdeas.length) console.log('  none on this page. Try --page product if your app only loads on product pages.');
+    const unnamed = [...new Set(assets.filter(u => !extensionHandle(u)).map(extensionName))].filter(Boolean);
+    if (unnamed.length) console.log(`\nNo handle in the address of: ${unnamed.join(', ')}. These are release names and change with every release. If one is yours, use your shopify://apps/ value or the name of a file it loads, such as yourapp.js.`);
     console.log('\nRun again with --script and --embed for a verdict.');
     return;
   }
