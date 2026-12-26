@@ -334,7 +334,14 @@ export function blockList(input) {
 // App blocks that carry the vendor's word but match none of the --embed values. A lead, never a verdict:
 // another app may name the vendor too, for example in a list of cookies.
 const says = (word, text) => new RegExp('(?:^|[^a-z0-9])' + word.replace(/[^a-z0-9]/g, '[^a-z0-9]') + '(?:[^a-z0-9]|$)', 'i').test(text);
-export function blockLeads(input, scriptWords, embedWords = []) {
+// The end of a script tag's path, when it is distinctive: assistance/init.js, but not js/app.js. A block that loads the
+// same file through the store's own address (/apps/lac/assistance/init.js) shows neither the vendor's host nor its name.
+export function filePath(address) {
+  const parts = stripQuery(String(address)).replace(/^(?:https?:)?\/\/[^/]+/, '').split('/').filter(Boolean).slice(-2);
+  const plain = s => COMMON.test(s) || /^(?:js|dist|build|lib|src|init|index|script|bundle|v?\d+(?:\.\d+)*|latest|prod|production|frontend|client|get)$/.test(s);
+  return parts.length === 2 && /\.m?js$/i.test(parts[1]) && !parts.map(s => s.toLowerCase().replace(/(?:\.min)?\.m?js$/, '')).every(plain) ? '/' + parts.join('/') : null;
+}
+export function blockLeads(input, scriptWords, embedWords = [], files = []) {
   const live = markup(input), names = unique([...scriptWords, ...embedWords]), leads = [];
   const named = text => names.some(w => says(w, text));
   for (const uri of appBlocks(live)) {
@@ -345,7 +352,7 @@ export function blockLeads(input, scriptWords, embedWords = []) {
     if (b.apps.length) continue; // Shopify names the app, so the marker above has already decided.
     // Extension files are left out: their handle is what counts, and page builders name files after other apps.
     const own = u => !/\/extensions\//.test(u) && scriptWords.some(w => says(w, u));
-    const load = b.loads.find(own), mention = b.mentions.find(own);
+    const load = b.loads.find(u => own(u) || (!/\/extensions\//.test(u) && files.some(f => u.endsWith(f)))), mention = b.mentions.find(own);
     if (load || mention) leads.push({embed: b.key, sign: load ? `loads ${load}` : `mentions ${mention}`});
     else if (b.key?.startsWith('__') && named(b.key)) leads.push({embed: b.key, sign: `is named ${b.key.slice(2)}`});
   }
@@ -401,7 +408,7 @@ export function evidence(page, cfg) {
   }
   embed.push(...unique(blockScripts).map(u => `${u} (loaded by an app block)`));
   if (cfg.embed.hasKey) embed.push(...unique(appBlockDivs(live).filter(d => cfg.embed.key(d.id)).map(d => `shopify-block-${d.id} (app block ID)`)));
-  const leads = embed.length ? [] : blockLeads(live, unique([...(cfg.script.words || []), ...legacy.map(u => vendorWord(upstream(u))).filter(Boolean)]), cfg.embed.words);
+  const leads = embed.length ? [] : blockLeads(live, unique([...(cfg.script.words || []), ...legacy.map(u => vendorWord(upstream(u))).filter(Boolean)]), cfg.embed.words, unique(legacy.map(u => filePath(upstream(u))).filter(Boolean)));
   // Inert references can be useful leads for a manual check. A template may be
   // inserted later by JavaScript, but its presence is not proof of a live embed.
   const inertAsset = !embed.length && !cfg.embed.empty && live.source !== page.html &&
@@ -491,7 +498,7 @@ export function blockLines(pages) {
   return lines.filter((l, i) => lines.findIndex(x => x.split('  ')[0] === l.split('  ')[0]) === i);
 }
 // Block IDs worth suggesting: the block names the same vendor as a script tag on the page or a pattern the user gave.
-export const blockIdeas = (pages, loader, script, embed) => unique(pages.flatMap(html => blockLeads(html, unique([...loader.map(u => vendorWord(upstream(u))).filter(Boolean), ...(script?.words || [])]), embed?.words)).map(l => l.embed).filter(v => v && !v.startsWith('shopify://')));
+export const blockIdeas = (pages, loader, script, embed) => unique(pages.flatMap(html => blockLeads(html, unique([...loader.map(u => vendorWord(upstream(u))).filter(Boolean), ...(script?.words || [])]), embed?.words, unique(loader.map(u => filePath(upstream(u))).filter(Boolean)))).map(l => l.embed).filter(v => v && !v.startsWith('shopify://')));
 export function checkScript(script) {
   if (script.hasKey) throw Error('--script takes part of your script tag URL. Put an app block ID in --embed.');
 }
