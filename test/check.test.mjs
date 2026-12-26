@@ -159,3 +159,11 @@ test('Product selection skips inert links and accepts a trailing slash', () => {
   assert.equal(productLink(html, base),'/products/live/');
   assert.equal(productLink('<a href="/products/not%2Fa-handle"><a href="/products/good">',base),'/products/good');
 });
+
+test('An app block with another script address is noted, and counted once its ID is given', () => {
+  const id = 'AK2cvU1YxM2RudVVoa__17368511000352060744';
+  const html = `<script>Shopify.shop = "acme-test.myshopify.com";</script><script>function asyncLoad() { var urls = ["https://api.sunny.example/loader.js"]; }</script><div id="shopify-block-${id}" class="shopify-block shopify-app-block"><script src="/a/sunny/loader.js"></script></div>`;
+  const go = embed => classify(ok(html), {script: matcher(['api.sunny.example/loader.js']), embed: matcher([embed])});
+  assert.equal(go('sunny-embed').status, 'at-risk'); assert.match(go('sunny-embed').notes.join(' '), new RegExp('--embed ' + id));
+  assert.equal(go(id).status, 'double');
+});

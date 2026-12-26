@@ -11,7 +11,7 @@ curl -O https://raw.githubusercontent.com/rishabhcli/switchproof/main/check.mjs
 node check.mjs a-store-with-your-app.com
 ```
 
-The first run lists what the store loads: the script tags in Shopify's loader, your theme app extension assets under `cdn.shopify.com/extensions/` and any `BEGIN app block` markers. It ends with suggested values:
+The first run lists what the store loads: the script tags in Shopify's loader, your theme app extension assets under `cdn.shopify.com/extensions/`, any `BEGIN app block` markers and the IDs of app blocks that carry no app name. It ends with suggested values:
 
 ```
 Candidate values (pick the ones that belong to your app):
@@ -20,6 +20,8 @@ Candidate values (pick the ones that belong to your app):
 ```
 
 A script tag created with `cache: true` loads from `cdn.shopify.com/proxy/<code>/your-host/...`, and the code is different on every store, so the suggestion is the address behind it. The same `--script` value matches cached and uncached tags.
+
+Some embeds load nothing from `cdn.shopify.com/extensions/`, or start your script from another address than the script tag does. For those, `--embed` also takes the ID Shopify gives the app block, such as `AK2cvU1YxM2RudVVoa__17368511000352060744`. The first run lists the IDs with what each block loads. An embed's ID is normally the same on every store.
 
 Pass yours for a verdict:
 
@@ -41,6 +43,7 @@ Options:
 
 - `--page product` also reads one product page, found from the home page or `/collections/all`. SwitchProof skips template placeholders and prefers a regular product to a gift card. If a product redirects to another shop or back to the home page, only the home page counts.
 - A reference in a comment, template or JSON data block does not prove an extension is running. When that is the only match, check the page in a browser before removing a script tag.
+- If `--embed` finds nothing but an app block on the page names your script's host or your app, the verdict comes with a note and the value to add.
 - `--path /collections/all` reads a fixed path instead of the home page.
 - `--json` prints the full result as JSON.
 - Exit codes: 0 checked, 1 usage or network error, 2 the store could not be read.

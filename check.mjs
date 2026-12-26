@@ -5,7 +5,7 @@
 // https://payhip.com/b/z1LVw
 const norm = x => String(x ?? '').replace(/\s+/g, ' ').trim();
 
-export const VERSION = '0.4.2';
+export const VERSION = '0.4.3';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SwitchProof/0.4';
 const RESERVED = /\.(local|internal|localhost|lan|home|arpa|test|invalid|example|onion)$/i;
 const HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -120,6 +120,27 @@ export function checkPath(p = '/') {
 // ---------- patterns ----------
 // A pattern that names a file: it has a file extension or an assets/ path in it.
 const FILE = /\.(?:m?js|css|json|svg|png|webp)\b|\bassets\b/i;
+// Shopify wraps app blocks in <div id="shopify-block-<ID>">. An app embed keeps one ID across stores and releases
+// (AK2cvU1YxM2RudVVoa__17368511000352060744). A block placed in a section ends with the app and block name plus six
+// random characters (AWDBiVXNMdXMvL1NpU__instafeed_app_block_VKA9Ar), so only "__instafeed_app_block" repeats.
+// Returns that repeating part, or null when the ID has none.
+export function blockKey(id) {
+  const m = /^(?:shopify-block-)?([a-z0-9]{12,28})__(?:(\d{10,22})|([a-z0-9]+(?:_[a-z0-9]+)*)_[a-z0-9]{6})(?:-\d+)?$/i.exec(String(id ?? '').trim());
+  if (!m) return null;
+  return m[2] ? `${m[1]}__${m[2]}` : /[a-z]{3}/i.test(m[3]) ? `__${m[3]}` : null;
+}
+// The word in a script address that names the vendor: goaffpro in api.goaffpro.com, sellup in sellup.herokuapp.com.
+const HOSTING = /\.(?:herokuapp\.com|cloudfront\.net|b-cdn\.net|azureedge\.net|web\.app|firebaseapp\.com|vercel\.app|netlify\.app|pages\.dev|workers\.dev|r2\.dev|fly\.dev|onrender\.com|github\.io|myshopify\.com|digitaloceanspaces\.com)$/i;
+const ANY_VENDOR = /(?:^|\.)(?:shopify\.com|shopifycdn\.(?:com|net)|jsdelivr\.net|unpkg\.com|amazonaws\.com|googleapis\.com|cloudflare\.com|googletagmanager\.com)$/i;
+const COMMON = /^(?:apps?|cdn\d*|api|web|www\d*|static|assets?|files?|media|public|scripts?|widgets?|loader|main|embed|block|store|stores|storefront|shop|shopify|theme|product|products|cart|app-embed|app-block|theme-app-extension|theme-extension)$/;
+export function vendorWord(address) {
+  const host = String(address).toLowerCase().replace(/^(?:https?:)?\/\//, '').split(/[/?#:]/)[0];
+  if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host) || /\.(?:m?js|css|json)$/.test(host) || ANY_VENDOR.test(host)) return null;
+  const labels = host.replace(HOSTING, '.x').split('.').slice(0, -1);
+  if (labels.length > 1 && /^(?:com?|net|org|gen|ac)$/.test(labels.at(-1)) && /\.[a-z]{2}$/.test(host)) labels.pop();
+  const word = labels.at(-1);
+  return word.length > 3 && !COMMON.test(word) ? word : null;
+}
 export function matcher(patterns = []) {
   const tests = patterns.filter(Boolean).map(p => {
     const re = /^\/(.+)\/([a-z]*)$/i.exec(p);
@@ -131,6 +152,8 @@ export function matcher(patterns = []) {
       t.file = FILE.test(re[1].replaceAll('\\', '')) ? t : null;
       return t;
     }
+    const key = blockKey(p) || /^__[a-z0-9]+(?:_[a-z0-9]+)*$/i.exec(p.trim())?.[0];
+    if (key) return Object.assign(() => false, {key: key.toLowerCase()});
     const low = p.trim().toLowerCase();
     if (low.length < 4) throw Error(`Pattern "${p}" is too short. Use a distinctive part of your script URL or extension handle.`);
     if (/^(https?:)?\/*(www\.)?(cdn\.shopify\.com(\/proxy)?|shopify(\.com)?|myshopify\.com|cloudfront\.net|herokuapp\.com|amazonaws\.com|s3\.amazonaws\.com|jsdelivr\.net|cdn\.jsdelivr\.net|unpkg\.com|googleapis\.com|firebaseapp\.com|vercel\.app|netlify\.app|azureedge\.net|\.js|https?:\/\/|extensions|assets)\/?$/i.test(low)) throw Error(`Pattern "${p}" matches other apps. Use your own host, path or file name.`);
@@ -145,6 +168,11 @@ export function matcher(patterns = []) {
   fn.file = s => tests.some(t => t.file && t.file(s));
   // A different app may happen to use this same block filename.
   fn.block = uri => tests.some(t => t(t.fullBlock ? uri : uri.split('/blocks/')[0] + '/'));
+  // App block IDs are compared with the ID itself, never with an address.
+  fn.key = id => { const k = blockKey(id)?.toLowerCase(); return Boolean(k) && tests.some(t => t.key === k); };
+  fn.hasKey = tests.some(t => t.key);
+  fn.words = unique(patterns.filter(Boolean).map(p => p.trim().toLowerCase()).filter(p => !/^\/.+\/[a-z]*$/.test(p) && !blockKey(p)).map(p => vendorWord(p)
+    || (/^(?:shopify:\/\/apps\/)?([a-z0-9]+(?:-[a-z0-9]+)*)(?:\/.*)?$/.exec(p)?.[1] ?? '')).filter(w => w.length > 3 && !COMMON.test(w)));
   fn.empty = !tests.length;
   return fn;
 }
@@ -262,28 +290,66 @@ export const scriptSources = html => unique(scriptSourceList(html));
 // <div class="shopify-block shopify-app-block"> or between BEGIN/END app block comments.
 // Returns [start, end) offsets.
 export function appBlockRanges(input) {
-  const html = markup(input).tags;
+  const live = markup(input);
   const ranges = [];
   let open = null;
-  for (const m of html.matchAll(/<!--\s*(BEGIN|END) app block\b[^>]*-->/g)) {
+  for (const m of live.tags.matchAll(/<!--\s*(BEGIN|END) app block\b[^>]*-->/g)) {
     if (m[1] === 'BEGIN') open = m.index;
     else if (open !== null) { ranges.push([open, m.index]); open = null; }
   }
-  const starts = [];
+  return [...ranges, ...appBlockDivs(live).map(d => [d.start, d.end])];
+}
+// The <div class="shopify-app-block"> wrappers alone, with the ID Shopify gave each one.
+export function appBlockDivs(input) {
+  const html = markup(input).tags;
+  const starts = [], blocks = [];
   for (const m of html.matchAll(/<div\b[^>]*>/gi)) {
-    const cls = m[0].match(/\sclass\s*=\s*(["'])([\s\S]*?)\1/i)?.[2];
-    if (cls && cls.split(/\s+/).includes('shopify-app-block')) starts.push([m.index, m.index + m[0].length]);
+    const attr = name => m[0].match(new RegExp('\\s' + name + '\\s*=\\s*(["\'])([\\s\\S]*?)\\1', 'i'))?.[2];
+    if (attr('class')?.split(/\s+/).includes('shopify-app-block')) starts.push([m.index, m.index + m[0].length, attr('id')?.replace(/^shopify-block-/, '') || null]);
   }
-  if (!starts.length) return ranges;
+  if (!starts.length) return blocks;
   const plain = html.replace(/<!--[\s\S]*?-->/g, m => ' '.repeat(m.length));
-  starts.forEach(([start, inner], i) => {
+  starts.forEach(([start, inner, id], i) => {
     // App blocks are not nested, so an unclosed one ends at the next block or section at the latest.
     const limit = Math.min(starts[i + 1]?.[0] ?? html.length, ...['id="shopify-section-', 'id="shopify-block-'].map(s => plain.indexOf(s, inner)).filter(n => n > 0));
     let depth = 1, end = limit;
     for (const m of plain.slice(inner, limit).matchAll(/<(\/?)div\b[^>]*>/gi)) if ((depth += m[1] ? -1 : 1) === 0) { end = inner + m.index; break; }
-    ranges.push([start, end]);
+    blocks.push({id, start, end});
   });
-  return ranges;
+  return blocks;
+}
+// What each app block wrapper loads (<script src>) and mentions (addresses in its markup and inline scripts), and its app when Shopify wrote one.
+const ADDRESS = /(?:https?:)?(?:\\?\/){2}[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\\?\/[^\s"'`<>\\)]*)*/gi;
+export function blockList(input) {
+  const live = markup(input);
+  const scripts = [...live.tags.matchAll(SCRIPT_SRC)].map(m => [m.index, abs(m[1])]);
+  return appBlockDivs(live).map(({id, start, end}) => {
+    const apps = appBlocks({source: '', tags: live.tags.slice(start, end)});
+    const vendors = list => unique(list.map(stripQuery)).filter(u => !/^(?:https?:)?\/\/(?:[\w-]+\.)*(?:w3\.org|schema\.org|myshopify\.com)(?:\/|$)|\/cdn\/shop\/|cdn\.shopify\.com\/(?:s|shopifycloud)\//i.test(u));
+    const loads = vendors(scripts.filter(([i]) => i >= start && i < end).map(([, u]) => u));
+    const mentions = vendors((live.source.slice(start, end).match(ADDRESS) || []).map(abs)).filter(u => !loads.includes(u));
+    return {id, key: blockKey(id), apps, loads, mentions};
+  });
+}
+// App blocks that carry the vendor's word but match none of the --embed values. A lead, never a verdict:
+// another app may name the vendor too, for example in a list of cookies.
+const says = (word, text) => new RegExp('(?:^|[^a-z0-9])' + word.replace(/[^a-z0-9]/g, '[^a-z0-9]') + '(?:[^a-z0-9]|$)', 'i').test(text);
+export function blockLeads(input, scriptWords, embedWords = []) {
+  const live = markup(input), names = unique([...scriptWords, ...embedWords]), leads = [];
+  const named = text => names.some(w => says(w, text));
+  for (const uri of appBlocks(live)) {
+    const app = uri.match(/^shopify:\/\/apps\/([^/]+)\//)?.[1];
+    if (app && named(app)) leads.push({embed: `shopify://apps/${app}/`, sign: `belongs to shopify://apps/${app}/`});
+  }
+  for (const b of blockList(live)) {
+    if (b.apps.length) continue; // Shopify names the app, so the marker above has already decided.
+    // Extension files are left out: their handle is what counts, and page builders name files after other apps.
+    const own = u => !/\/extensions\//.test(u) && scriptWords.some(w => says(w, u));
+    const load = b.loads.find(own), mention = b.mentions.find(own);
+    if (load || mention) leads.push({embed: b.key, sign: load ? `loads ${load}` : `mentions ${mention}`});
+    else if (b.key?.startsWith('__') && named(b.key)) leads.push({embed: b.key, sign: `is named ${b.key.slice(2)}`});
+  }
+  return leads.filter((l, i) => leads.findIndex(x => (x.embed || x.sign) === (l.embed || l.sign)) === i);
 }
 export function shopInfo(html) {
   const shop = html.match(/Shopify\.shop\s*=\s*["']([a-z0-9][a-z0-9-]*\.myshopify\.com)["']/i)?.[1]?.toLowerCase() || null;
@@ -334,6 +400,8 @@ export function evidence(page, cfg) {
     if (isLegacy(u) && !/cdn\.shopify\.com\/extensions\//.test(u)) (inBlock ? blockScripts : outside).push(stripQuery(u));
   }
   embed.push(...unique(blockScripts).map(u => `${u} (loaded by an app block)`));
+  if (cfg.embed.hasKey) embed.push(...unique(appBlockDivs(live).filter(d => cfg.embed.key(d.id)).map(d => `shopify-block-${d.id} (app block ID)`)));
+  const leads = embed.length ? [] : blockLeads(live, unique([...(cfg.script.words || []), ...legacy.map(u => vendorWord(upstream(u))).filter(Boolean)]), cfg.embed.words);
   // Inert references can be useful leads for a manual check. A template may be
   // inserted later by JavaScript, but its presence is not proof of a live embed.
   const inertAsset = !embed.length && !cfg.embed.empty && live.source !== page.html &&
@@ -344,7 +412,7 @@ export function evidence(page, cfg) {
   const loaderSet = new Set(loader.map(stripQuery)), seen = new Map();
   for (const u of outside) seen.set(u, (seen.get(u) || 0) + 1);
   const theme = [...seen].filter(([u, n]) => n - (page.rendered && loaderSet.has(u) ? 1 : 0) > 0).map(([u]) => u);
-  return {info, loaderCount: loader.length, legacy: legacy.map(stripQuery), embed: [...embed, ...markers], themeCode: theme, lookalikes, inertAsset};
+  return {info, loaderCount: loader.length, legacy: legacy.map(stripQuery), embed: [...embed, ...markers], themeCode: theme, lookalikes, inertAsset, leads};
 }
 
 // A page that cannot be read as a storefront gets its final status here; a readable page returns null.
@@ -376,12 +444,13 @@ export function decide(ev, cfg) {
   else status = 'absent';
   if (legacy.length > 1) notes.push(`${legacy.length} matching script tags.`);
   if (!embed.length && ev.lookalikes?.length) notes.push(`Not counted as your embed: files with your --embed pattern in their name, loaded by another extension (${ev.lookalikes.join(', ')}). If that extension is yours, use its handle as --embed.`);
+  if (!embed.length) for (const {sign, embed: value} of (ev.leads || []).slice(0, 3)) notes.push(`An app block on this page ${sign} and may be yours. ${value ? `If it is, add --embed ${value} and run again.` : 'If it is, the store already has your app block. Check it in the theme editor.'}`);
   if (!embed.length && ev.inertAsset) notes.push('An extension file matched only in a comment, template or data block. Check whether it loads in a browser before changing the script tag.');
   if (ev.loaderCount && !legacy.length && cfg.script.empty) notes.push('No --script pattern was given.');
   return {status, notes};
 }
 
-const shape = (page, ev, status, notes) => ({http: page.http ?? null, finalUrl: page.finalUrl ?? null, via: page.via ?? 'direct', ms: page.ms ?? null, rendered: Boolean(page.rendered), status, shop: ev.info.shop, theme: ev.info.theme, legacy: ev.legacy, embed: ev.embed, themeCode: ev.themeCode, loaderCount: ev.loaderCount, notes, reason: STATUS[status].help});
+const shape = (page, ev, status, notes) => ({http: page.http ?? null, finalUrl: page.finalUrl ?? null, via: page.via ?? 'direct', ms: page.ms ?? null, rendered: Boolean(page.rendered), status, shop: ev.info.shop, theme: ev.info.theme, legacy: ev.legacy, embed: ev.embed, themeCode: ev.themeCode, leads: ev.embed.length ? [] : ev.leads.slice(0, 3), loaderCount: ev.loaderCount, notes, reason: STATUS[status].help});
 
 export function classify(page, cfg) {
   const bad = unreadable(page);
@@ -395,7 +464,7 @@ export function classify(page, cfg) {
 // theme copy may only render on product templates.
 export function classifyPages(pages, cfg) {
   const evs = pages.map(p => evidence(p, cfg));
-  const merged = {info: {shop: evs.map(e => e.info.shop).find(Boolean) || null, theme: evs.map(e => e.info.theme).find(Boolean) || null}, loaderCount: Math.max(...evs.map(e => e.loaderCount)), legacy: unique(evs.flatMap(e => e.legacy)), embed: unique(evs.flatMap(e => e.embed)), themeCode: unique(evs.flatMap(e => e.themeCode)), lookalikes: unique(evs.flatMap(e => e.lookalikes)), inertAsset: evs.some(e => e.inertAsset)};
+  const merged = {info: {shop: evs.map(e => e.info.shop).find(Boolean) || null, theme: evs.map(e => e.info.theme).find(Boolean) || null}, loaderCount: Math.max(...evs.map(e => e.loaderCount)), legacy: unique(evs.flatMap(e => e.legacy)), embed: unique(evs.flatMap(e => e.embed)), themeCode: unique(evs.flatMap(e => e.themeCode)), lookalikes: unique(evs.flatMap(e => e.lookalikes)), inertAsset: evs.some(e => e.inertAsset), leads: evs.flatMap(e => e.leads).filter((l, i, all) => all.findIndex(x => x.embed === l.embed && (l.embed || x.sign === l.sign)) === i)};
   const {status, notes} = decide(merged, cfg);
   return {...shape(pages.at(-1), merged, status, notes), ms: pages.reduce((s, p) => s + (p.ms || 0), 0), rendered: pages.some(p => p.rendered)};
 }
@@ -410,6 +479,21 @@ export function checkAppIds(cfg) {
   if (cfg.clientId && !/^[A-Za-z0-9_-]{8,64}$/.test(cfg.clientId)) throw Error('--client-id should be your app\'s client_id (api_key) from shopify.app.toml.');
   if (cfg.handle && !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(cfg.handle)) throw Error('--handle is the app embed block file name without .liquid, for example app-embed.');
   if (cfg.template && !['product', 'collection', 'article', 'blog', 'index', 'page', 'cart', 'search'].includes(cfg.template)) throw Error('--template must be one of product, collection, article, blog, index, page, cart or search.');
+}
+
+// The app blocks on a page that can only be told apart by ID, one line each, for discover.
+export function blockLines(pages) {
+  const lines = pages.flatMap(html => blockList(html)).filter(b => b.key && !b.apps.length).map(b => {
+    const label = u => extensionName(u) ? `extension ${extensionHandle(u) || extensionName(u)}` : u;
+    const files = unique([...b.loads, ...b.mentions].map(label)), first = files[0];
+    return `${b.key}  ${first ? `${b.loads.length ? 'loads' : 'mentions'} ${first}${files.length > 1 ? ` and ${files.length - 1} more` : ''}` : 'names no file or address'}`;
+  });
+  return lines.filter((l, i) => lines.findIndex(x => x.split('  ')[0] === l.split('  ')[0]) === i);
+}
+// Block IDs worth suggesting: the block names the same vendor as a script tag on the page or a pattern the user gave.
+export const blockIdeas = (pages, loader, script, embed) => unique(pages.flatMap(html => blockLeads(html, unique([...loader.map(u => vendorWord(upstream(u))).filter(Boolean), ...(script?.words || [])]), embed?.words)).map(l => l.embed).filter(v => v && !v.startsWith('shopify://')));
+export function checkScript(script) {
+  if (script.hasKey) throw Error('--script takes part of your script tag URL. Put an app block ID in --embed.');
 }
 
 // ---------- fetching ----------
@@ -644,6 +728,7 @@ async function main() {
   const target = normalize(o._[0], checkPath(o.path || '/'));
   if (!target.ok) throw Error(`${target.reason}: ${o._[0]}`);
   const cfg = {script: matcher(o.script), embed: matcher(o.embed), markers: [], page: o.page || 'home'};
+  checkScript(cfg.script);
   const discovery = cfg.script.empty && cfg.embed.empty;
   // Discovery reads the same pages as a verdict, then lists everything instead of only matches.
   const pages = [];
@@ -662,8 +747,9 @@ async function main() {
     show('Script tags in the legacy loader', loader.map(loaderLine));
     show('App embed and app block markers', blocks);
     show('Theme app extension assets', assets);
+    show('App blocks known only by their ID', blockLines(pages));
     const ideas = scriptIdeas(loader);
-    const embedIdeas = [...new Set([...assets.map(extensionHandle), ...blocks.map(b => b.match(/^shopify:\/\/apps\/[^/]+\//)?.[0])].filter(Boolean))];
+    const embedIdeas = [...new Set([...assets.map(extensionHandle), ...blocks.map(b => b.match(/^shopify:\/\/apps\/[^/]+\//)?.[0]), ...blockIdeas(pages, loader)].filter(Boolean))];
     console.log('\nCandidate values (pick the ones that belong to your app):');
     for (const s of ideas) console.log(`  --script ${s}`);
     for (const e of embedIdeas) console.log(`  --embed ${e}`);
