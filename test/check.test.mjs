@@ -167,3 +167,33 @@ test('An app block with another script address is noted, and counted once its ID
   assert.equal(go('sunny-embed').status, 'at-risk'); assert.match(go('sunny-embed').notes.join(' '), new RegExp('--embed ' + id));
   assert.equal(go(id).status, 'double');
 });
+
+test('Use the real script attributes, including minified HTML, and ignore examples inside attributes', () => {
+  const url = '//cdn.sundial.example/widget.js';
+  const config = {script: matcher(['cdn.sundial.example/widget.js']), embed: matcher(['sundial-app'])};
+  const check = html => classify({http:200, finalUrl:'https://acme.example.com/', html:'<script>Shopify.shop="acme.myshopify.com";</script>'+html}, config);
+  const active = `<script defer src=${url}></script>`;
+  const loader = `<script>function asyncLoad() { const urls = ["${url}"]; }</script>`;
+  for (const tag of [active, `<SCRIPT SRC = ${url} async></SCRIPT>`,
+    `<script data-rule="a > b" type="module" src="${url}"></script>`,
+    `<script data-note='try src="//example.org/demo.js"' src="${url}"></script>`,
+    `<script data-note='type="application/json"' src="${url}"></script>`,
+    `<script-placeholder></script-placeholder>${active}`]) {
+    assert.equal(check(tag).status, 'theme-code', tag);
+    assert.equal(check(`<div class=shopify-app-block>${tag}</div>`).status, 'migrated', tag);
+    assert.equal(check(`${loader}<div data-a="x > 2" class='shopify-app-block'>${tag}</div>`).status, 'double', tag);
+  }
+  for (const tag of [`<script data-src="${url}"></script>`, `<script data-demo='use src="${url}"'></script>`,
+    `<span title='sample <script src="${url}"></script>'></span>`, `<script-placeholder src="${url}"></script-placeholder>`,
+    `<script src=//other.example/demo.js src="${url}"></script>`, `<script type="text/plain" src="${url}"></script>`,
+    `<script type="text/lazyload" src="${url}"></script>`]) {
+    assert.equal(check(tag).status, 'absent', tag);
+    assert.equal(check(`${loader}<div class='shopify-app-block'>${tag}</div>`).status, 'at-risk', tag);
+    assert.equal(check(tag+active).status, 'theme-code', tag);
+  }
+  assert.equal(check(`<div aria-label='use class="shopify-app-block"'>${active}</div>`).status, 'theme-code');
+  const nested = check(`<div class=shopify-app-block><div class=shopify-app-block>${active}</div>${active}</div>`);
+  assert.equal(nested.status, 'migrated');
+  assert.deepEqual(nested.themeCode, []);
+  assert.equal(check(`<div class=shopify-app-block><section id='shopify-section-footer'>${active}</section>`).status, 'theme-code');
+});

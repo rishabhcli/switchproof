@@ -189,42 +189,104 @@ export const upstream = u => viaProxy(u) ? u.replace(PROXY, 'https://') : u;
 export const loaderLine = u => viaProxy(u) ? `${stripQuery(upstream(u))}  (cached by Shopify at cdn.shopify.com/proxy/...)` : stripQuery(u);
 export const scriptIdeas = loader => unique(loader.map(u => { try { const x = new URL(upstream(u)); return x.host + x.pathname; } catch { return null; } }).filter(Boolean));
 
-// Keep source offsets for app blocks. Tags inside script strings, comments and inert
-// HTML are not storefront elements. Shopify's app block comments carry real evidence.
-// Source retains inline JavaScript for asyncLoad and URLs loaded dynamically by apps.
+// Read one start tag. A '>' or an example src inside a quoted value isn't markup.
+// Consume the whole tag once, and use the first occurrence of each attribute as the browser does.
+function readTag(html, start) {
+  let i = start + 1;
+  const close = html[i] === '/'; if (close) i++;
+  if (!/[a-z]/i.test(html[i] ?? '')) return null;
+  const first = i;
+  while (i < html.length && !/[\t\n\f\r />]/.test(html[i])) i++;
+  const name = html.slice(first, i).toLowerCase();
+  const attrs = Object.create(null);
+  const space = () => { while (i < html.length && /[\t\n\f\r ]/.test(html[i])) i++; };
+  while (i < html.length) {
+    space();
+    if (html[i] === '>') return {name, close, attrs, start, end:i+1};
+    if (html[i] === '/') { i++; continue; }
+    const k = i++;
+    while (i < html.length && !/[\t\n\f\r />=]/.test(html[i])) i++;
+    const key = html.slice(k,i).toLowerCase();
+    space();
+    let val = '';
+    if (html[i] === '=') {
+      i++; space();
+      const q = html[i];
+      if (q === '"' || q === "'") {
+        const end = html.indexOf(q,i+1); if (end < 0) break;
+        val = html.slice(i+1,end); i = end+1;
+      } else {
+        const v = i;
+        while (i < html.length && !/[\t\n\f\r >]/.test(html[i])) i++;
+        val = html.slice(v,i);
+      }
+    }
+    if (!(key in attrs)) attrs[key] = val;
+  }
+  return null;
+}
+function decodeAttr(v) {
+  return v.replace(/&(?:#(?:([0-9]+)|x([0-9a-f]+))|amp|quot|apos|lt|gt|sol|colon);/gi, (s,d,h) => {
+    if (!d && !h) return ({'&amp;':'&','&quot;':'"','&apos;':"'",'&lt;':'<','&gt;':'>','&sol;':'/','&colon;':':'})[s] ?? s;
+    const n = Number.parseInt(d ?? h,d ? 10 : 16);
+    return n > 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : '\ufffd';
+  });
+}
+function executable(attrs) {
+  const t = decodeAttr(attrs.type || '').trim().toLowerCase();
+  return !t || t === 'module' || /^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/(?:javascript1\.[0-5]|jscript|livescript))$/.test(t);
+}
+
+// Preserve source offsets for extension comments, and collect live HTML elements
+// separately. Strings in data attributes or JavaScript aren't script elements.
 function markup(html) {
   if (typeof html !== 'string') return html;
-  const token = /<!--|<\/?template\b[^>]*>|<(script|style|textarea|title|noscript)\b[^>]*>/gi;
-  const source = [], tags = [];
+  const token = /<!--|<\/?[a-z]/gi;
+  const source = [], tags = [], scripts = [], divs = [];
   let pos = 0, depth = 0, m;
   const copy = (end, inert = false, raw = false) => {
+    if (pos === end) return;
     const s = html.slice(pos, end), blank = inert || raw ? ' '.repeat(s.length) : '';
     source.push(inert ? blank : s); tags.push(inert || raw ? blank : s); pos = end;
   };
   while ((m = token.exec(html))) {
-    copy(m.index, depth > 0);
     if (m[0] === '<!--') {
+      copy(m.index, depth > 0);
       const end = html.indexOf('-->', token.lastIndex);
       token.lastIndex = end < 0 ? html.length : end + 3;
       const marker = /^<!--\s*(?:BEGIN|END) app block\b/.test(html.slice(m.index,token.lastIndex));
       copy(token.lastIndex, depth > 0 || !marker);
-    } else if (!m[1]) {
-      depth = m[0][1] === '/' ? Math.max(0, depth - 1) : depth + 1;
-      copy(token.lastIndex, true);
-    } else {
-      const name = m[1].toLowerCase();
-      const end = new RegExp('</'+name+'\\s*>','ig'); end.lastIndex = token.lastIndex;
-      const close = end.exec(html);
-      const inert = depth > 0 || !['script','style'].includes(name) ||
-        (name === 'script' && /\stype\s*=\s*["']?(?:application\/(?:ld\+)?json|text\/(?:template|html|x-[\w-]+-template))\b/i.test(m[0]));
+      continue;
+    }
+    const tag = readTag(html, m.index);
+    if (!tag) break;
+    const {name, close, attrs, start, end} = tag;
+    token.lastIndex = end;
+    if (name === 'template') {
+      copy(start, depth > 0);
+      depth = close ? Math.max(0, depth - 1) : depth + 1;
+      copy(end, true);
+    } else if (!close && ['script','style','textarea','title','noscript'].includes(name)) {
+      copy(start, depth > 0);
+      const stop = new RegExp('</'+name+'\\s*>','ig'); stop.lastIndex = end;
+      const closing = stop.exec(html);
+      const inert = depth > 0 || !['script','style'].includes(name) || (name === 'script' && !executable(attrs));
+      if (!inert && name === 'script' && attrs.src?.trim()) scripts.push({index:start, src:decodeAttr(attrs.src.trim())});
+      copy(end, inert);
+      copy(closing?.index ?? html.length, inert, true);
+      token.lastIndex = closing ? stop.lastIndex : html.length;
       copy(token.lastIndex, inert);
-      copy(close?.index ?? html.length, inert, true);
-      token.lastIndex = close ? end.lastIndex : html.length;
-      copy(token.lastIndex, inert);
+    } else if (!depth) {
+      const id = !close && attrs.id ? decodeAttr(attrs.id) : '';
+      if (/^shopify-(?:block|section)-/.test(id)) divs.push({start, boundary:true});
+      if (name === 'div') {
+        const block = !close && Boolean(attrs.class && decodeAttr(attrs.class).split(/\s+/).includes('shopify-app-block'));
+        divs.push({start, close, block, id: block ? id.replace(/^shopify-block-/, '') || null : null});
+      }
     }
   }
   copy(html.length, depth > 0);
-  return {source:source.join(''), tags:tags.join('')};
+  return {source:source.join(''), tags:tags.join(''), scripts, divs};
 }
 
 // The HTML loader writes a JSON array, sometimes across several lines. Brackets
@@ -275,14 +337,10 @@ export function ownExtension(url, match) {
   const cut = url.indexOf('/assets/');
   return match(cut < 0 ? url : url.slice(0, cut + 8)) || Boolean(match.file?.(url));
 }
-const SCRIPT_SRC = /<script\b[^>]*?\ssrc\s*=\s*["']([^"']+)["']/gi;
-// Keep one entry per source element. Rendered pages can contain both a loader
-// injection and a theme copy of the exact same URL.
+// One element per installation, even when two elements have the same URL.
 export function scriptPlacements(input) {
   const live = markup(input), ranges = appBlockRanges(live);
-  return [...live.tags.matchAll(SCRIPT_SRC)].map(m => ({
-    url: abs(m[1]), inBlock: ranges.some(([a,b]) => m.index >= a && m.index < b),
-  }));
+  return live.scripts.map(({src,index}) => ({url:abs(src), inBlock:ranges.some(([a,b]) => index >= a && index < b)}));
 }
 export const scriptSourceList = html => scriptPlacements(html).map(s => s.url);
 export const scriptSources = html => unique(scriptSourceList(html));
@@ -301,28 +359,27 @@ export function appBlockRanges(input) {
 }
 // The <div class="shopify-app-block"> wrappers alone, with the ID Shopify gave each one.
 export function appBlockDivs(input) {
-  const html = markup(input).tags;
-  const starts = [], blocks = [];
-  for (const m of html.matchAll(/<div\b[^>]*>/gi)) {
-    const attr = name => m[0].match(new RegExp('\\s' + name + '\\s*=\\s*(["\'])([\\s\\S]*?)\\1', 'i'))?.[2];
-    if (attr('class')?.split(/\s+/).includes('shopify-app-block')) starts.push([m.index, m.index + m[0].length, attr('id')?.replace(/^shopify-block-/, '') || null]);
+  const {tags, divs} = markup(input), blocks = [];
+  // Stop an unclosed wrapper at the next Shopify section or block ID.
+  let open = null, depth = 0;
+  for (const d of divs) {
+    if (d.boundary) {
+      if (open) blocks.push({...open, end:d.start});
+      open = null;
+    } else if (d.block && !open) {
+      open = {id:d.id, start:d.start}; depth = 1;
+    } else if (open && (depth += d.close ? -1 : 1) === 0) {
+      blocks.push({...open, end:d.start}); open = null;
+    }
   }
-  if (!starts.length) return blocks;
-  const plain = html.replace(/<!--[\s\S]*?-->/g, m => ' '.repeat(m.length));
-  starts.forEach(([start, inner, id], i) => {
-    // App blocks are not nested, so an unclosed one ends at the next block or section at the latest.
-    const limit = Math.min(starts[i + 1]?.[0] ?? html.length, ...['id="shopify-section-', 'id="shopify-block-'].map(s => plain.indexOf(s, inner)).filter(n => n > 0));
-    let depth = 1, end = limit;
-    for (const m of plain.slice(inner, limit).matchAll(/<(\/?)div\b[^>]*>/gi)) if ((depth += m[1] ? -1 : 1) === 0) { end = inner + m.index; break; }
-    blocks.push({id, start, end});
-  });
+  if (open) blocks.push({...open, end:tags.length});
   return blocks;
 }
 // What each app block wrapper loads (<script src>) and mentions (addresses in its markup and inline scripts), and its app when Shopify wrote one.
 const ADDRESS = /(?:https?:)?(?:\\?\/){2}[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\\?\/[^\s"'`<>\\)]*)*/gi;
 export function blockList(input) {
   const live = markup(input);
-  const scripts = [...live.tags.matchAll(SCRIPT_SRC)].map(m => [m.index, abs(m[1])]);
+  const scripts = live.scripts.map(({index,src}) => [index, abs(src)]);
   return appBlockDivs(live).map(({id, start, end}) => {
     const apps = appBlocks({source: '', tags: live.tags.slice(start, end)});
     const vendors = list => unique(list.map(stripQuery)).filter(u => !/^(?:https?:)?\/\/(?:[\w-]+\.)*(?:w3\.org|schema\.org|myshopify\.com)(?:\/|$)|\/cdn\/shop\/|cdn\.shopify\.com\/(?:s|shopifycloud)\//i.test(u));
