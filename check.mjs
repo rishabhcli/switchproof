@@ -446,7 +446,7 @@ export function productLink(html, base) {
       const handle = decodeURIComponent(path.split('/').filter(Boolean).at(-1));
       // A template literal or Liquid placeholder is not a product link.
       if (/[{}<>\/\\?#\s]/.test(handle)) continue;
-      if (/(?:^|[-_])gift[-_]?cards?(?:$|[-_])/i.test(handle)) { gift ??= path; continue; }
+      if (/(?:^|[-_])(?:e[-_]?)?gift[-_]?cards?(?:$|[-_])/i.test(handle)) { gift ??= path; continue; }
       return path;
     } catch {}
   }

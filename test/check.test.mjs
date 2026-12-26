@@ -261,3 +261,15 @@ test('Text inside iframe and legacy raw-text elements is not live storefront mar
     assert.equal(productLink(html+'<a href=/products/real>','https://store.example/'),'/products/real',name);
   }
 });
+
+test('Product metadata and eGift cards do not displace a regular product link', () => {
+  const base='https://store.example/';
+  const regular='<a href="/products/coffee-mug">Mug</a>';
+  assert.equal(productLink('<link rel="canonical" href="/products/page">'+regular,base),'/products/coffee-mug');
+  for(const slug of ['egift-cards','e-gift-card','custom_egift_card','giftcard']){
+    const gift=`<a href="/products/${slug}">Gift</a>`;
+    assert.equal(productLink(gift+regular,base),'/products/coffee-mug',slug);
+    assert.equal(productLink(gift,base),'/products/'+slug);
+  }
+  assert.equal(productLink('<a href=/products/gift-cardigan>'+regular,base),'/products/gift-cardigan');
+});
