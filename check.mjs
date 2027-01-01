@@ -5,7 +5,7 @@
 // https://payhip.com/b/z1LVw
 const norm = x => String(x ?? '').replace(/\s+/g, ' ').trim();
 
-export const VERSION = '0.4.3';
+export const VERSION = '0.4.4';
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SwitchProof/0.4';
 const RESERVED = /\.(local|internal|localhost|lan|home|arpa|test|invalid|example|onion)$/i;
 const HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -19,6 +19,7 @@ export const STATUS = {
   'theme-code': {label: 'Theme code',    tone: 'uncertain', rank: 2,  group: 'theme-code', help: 'A copy of your script is hard-coded in the theme. It keeps loading after the cutoff, but it sits outside your app and stays after an uninstall.'},
   migrated:     {label: 'Migrated',      tone: 'seen',      rank: 3,  group: 'migrated',   help: 'Your app embed is active on the published theme and no script tag was found.'},
   absent:       {label: 'Not detected',  tone: 'muted',     rank: 4,  group: 'absent',     help: 'Neither path appeared on the checked page. The app may be uninstalled, or it may only load on other templates. Try --page product.'},
+  'home-only':  {label: 'Home only',     tone: 'uncertain', rank: 5,  group: 'other',      help: 'The product page could not be checked. The home page alone cannot confirm a product-page installation.'},
   unavailable:  {label: 'Unavailable',   tone: 'muted',     rank: 5,  group: 'other',      help: 'Shopify answers "This store is currently unavailable" at this address. The store is closed or paused, or the address no longer points to a store.'},
   locked:       {label: 'Password page', tone: 'muted',     rank: 6,  group: 'other',      help: 'The storefront is password protected, so its theme output is not public.'},
   blocked:      {label: 'Blocked',       tone: 'muted',     rank: 7,  group: 'other',      help: 'The store refused an automated request. Retry later, or use the Context.dev fallback.'},
@@ -233,8 +234,16 @@ function decodeAttr(v) {
   });
 }
 function executable(attrs) {
-  const t = decodeAttr(attrs.type || '').trim().toLowerCase();
-  return !t || t === 'module' || /^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/(?:javascript1\.[0-5]|jscript|livescript))$/.test(t);
+  // Modern browsers skip classic nomodule fallbacks. Module names are exact
+  // (case aside); only MIME types accept surrounding ASCII whitespace.
+  const type = decodeAttr(attrs.type ?? '').toLowerCase();
+  if (type === 'module') return true;
+  if ('nomodule' in attrs) return false;
+  // An explicit empty type selects classic JS even if language is present.
+  if (!type && ('type' in attrs || !attrs.language)) return true;
+  const mime = type ? type.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '')
+    : 'text/' + decodeAttr(attrs.language).toLowerCase();
+  return /^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/(?:javascript1\.[0-5]|jscript|livescript))$/.test(mime);
 }
 
 // Preserve source offsets for extension comments, and collect live HTML elements
@@ -243,7 +252,7 @@ function markup(html) {
   if (typeof html !== 'string') return html;
   const token = /<!--|<\/?[a-z]/gi;
   const source = [], scripts = [], divs = [], links = [], inline = [], comments = [];
-  let pos = 0, depth = 0, m;
+  let pos = 0, depth = 0, m, features = false;
   const copy = (end, inert = false) => {
     if (pos === end) return;
     source.push(inert ? ' '.repeat(end - pos) : html.slice(pos, end)); pos = end;
@@ -273,6 +282,7 @@ function markup(html) {
       copy(start, depth > 0);
       const stop = new RegExp('</'+name+'\\s*>','ig'); stop.lastIndex = end;
       const closing = stop.exec(html);
+      if (!depth && name === 'script' && decodeAttr(attrs.id || '') === 'shopify-features') features = true;
       const inert = depth > 0 || !['script','style'].includes(name) || (name === 'script' && !executable(attrs));
       if (!inert && name === 'script' && attrs.src?.trim()) scripts.push({index:start, src:decodeAttr(attrs.src.trim())});
       // Browsers ignore fallback text in external scripts, even with an empty src.
@@ -292,7 +302,7 @@ function markup(html) {
     }
   }
   copy(html.length, depth > 0);
-  return {source:source.join(''), scripts, divs, links, inline, comments};
+  return {source:source.join(''), scripts, divs, links, inline, comments, features};
 }
 
 // The HTML loader writes a JSON array, sometimes across several lines. Brackets
@@ -421,20 +431,72 @@ export function blockLeads(input, scriptWords, embedWords = [], files = []) {
   }
   return leads.filter((l, i) => leads.findIndex(x => (x.embed || x.sign) === (l.embed || l.sign)) === i);
 }
-export function shopInfo(html) {
-  const shop = html.match(/Shopify\.shop\s*=\s*["']([a-z0-9][a-z0-9-]*\.myshopify\.com)["']/i)?.[1]?.toLowerCase() || null;
-  let theme = null;
-  const t = html.match(/Shopify\.theme\s*=\s*(\{[^\n]*?\});/);
-  if (t) { try { const o = JSON.parse(t[1]); theme = {name: String(o.name ?? ''), id: o.id ?? null, role: o.role ?? null, schema: o.schema_name ?? null}; } catch {} }
-  // Online Store theme pages always carry Shopify's content_for_header. Shopify CDN images alone
-  // also appear on headless storefronts, where script tags and app embeds never run.
-  const shopify = Boolean(shop || theme || /Shopify\.routes|id="shopify-features"|\/cdn\/shop\/t\/\d+\/assets\/|\/cdn\/shop\/files\//.test(html));
+// Read Shopify's header assignments as data. A theme can include sample shops
+// in HTML templates, script fallback text, comments and JS strings. Never run it.
+function quotedEnd(text, at) {
+  for (let i = at + 1; i < text.length; i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === text[at]) return i + 1;
+  }
+  return text.length;
+}
+function objectEnd(text, at) {
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    if (text[i] === '"') i = quotedEnd(text, i) - 1;
+    else if (text[i] === '{') depth++;
+    else if (text[i] === '}' && --depth === 0) return i + 1;
+  }
+  return text.length;
+}
+export function shopInfo(input) {
+  const live = markup(input);
+  let shop = null, theme = null, routes = false, conflict = false;
+  const token = /\/\/|\/\*|["'`]|(?<![\w$.])(?:(?:window|globalThis)\s*\.\s*)?Shopify\s*\.\s*(shop|theme|routes)\s*=(?!=|>)\s*/g;
+  const domain = /(["'])([a-z0-9][a-z0-9-]{0,62}\.myshopify\.com)\1(?=[ \t]*(?:[,;\r\n}]|$))/iy;
+  for (const js of live.inline) {
+    if (!js.includes('Shopify')) continue;
+    token.lastIndex = 0;
+    let m;
+    while ((m = token.exec(js))) {
+      const i = token.lastIndex;
+      if (m[0] === '//') {
+        const end = js.indexOf('\n', i);
+        token.lastIndex = end < 0 ? js.length : end + 1;
+      } else if (m[0] === '/*') {
+        const end = js.indexOf('*/', i);
+        token.lastIndex = end < 0 ? js.length : end + 2;
+      } else if (!m[1]) token.lastIndex = quotedEnd(js, m.index);
+      else if (m[1] === 'routes') routes = true;
+      else if (m[1] === 'shop') {
+        domain.lastIndex = i;
+        const name = domain.exec(js)?.[2]?.toLowerCase();
+        if (name) {
+          if (shop && shop !== name) conflict = true;
+          shop = name;
+          token.lastIndex = domain.lastIndex;
+        }
+      } else if (js[i] === '{') {
+        token.lastIndex = objectEnd(js, i);
+        try {
+          const o = JSON.parse(js.slice(i, token.lastIndex));
+          if (theme?.id != null && o.id != null && String(theme.id) !== String(o.id)) conflict = true;
+          if (theme?.id == null || o.id != null) theme = {name: String(o.name ?? ''), id: o.id ?? null, role: o.role ?? null, schema: o.schema_name ?? null};
+        } catch {}
+      }
+    }
+  }
+  if (conflict) return {shop:null, theme:null, shopify:true, conflict:true};
+  // A real features data block identifies a theme, but its JSON is not JavaScript.
+  const shopify = Boolean(shop || theme || routes || live.features || /\/cdn\/shop\/t\/\d+\/assets\/|\/cdn\/shop\/files\//.test(live.source));
   return {shop, theme, shopify};
 }
 // Prefer a regular product template. Gift cards often have their own template without the app.
 // Keep the first gift card as a fallback for stores with no other product links.
-export function productLink(html, base) {
-  let origin, gift = null; try { origin = new URL(base); } catch { return null; }
+export const productLink = (html, base) => productLinks(html, base)[0] ?? null;
+export function productLinks(html, base, max = 1) {
+  const found = [];
+  let origin, gift = null; try { origin = new URL(base); } catch { return found; }
   for (const raw of markup(html).links) {
     try {
       const href = decodeAttr(raw).trim();
@@ -447,10 +509,11 @@ export function productLink(html, base) {
       // A template literal or Liquid placeholder is not a product link.
       if (/[{}<>\/\\?#\s]/.test(handle)) continue;
       if (/(?:^|[-_])(?:e[-_]?)?gift[-_]?cards?(?:$|[-_])/i.test(handle)) { gift ??= path; continue; }
-      return path;
+      if (!found.includes(path)) found.push(path);
+      if (found.length >= max) return found;
     } catch {}
   }
-  return gift;
+  return found.length || !gift ? found : [gift];
 }
 const CHALLENGE = /cf-chl-|challenge-platform|Just a moment\.\.\.|Your connection needs to be verified|captcha-delivery|px-captcha|Access to this page has been denied/i;
 const UNAVAILABLE = /<title>\s*Store unavailable\s*<\/title>|class="shop-404"|This store is currently unavailable|Sorry, this shop is currently unavailable|This shop is unavailable/i;
@@ -458,9 +521,8 @@ const hostOf = u => { try { return new URL(u).hostname; } catch { return ''; } }
 const pathOf = u => { try { return new URL(u).pathname; } catch { return '/'; } };
 
 // Collects the evidence on one storefront page.
-export function evidence(page, cfg) {
-  const info = shopInfo(page.html);
-  const live = markup(page.html);
+export function evidence(page, cfg, live = markup(page.html)) {
+  const info = shopInfo(live);
   const loader = loaderUrls(live);
   const isLegacy = u => cfg.script(u) || cfg.script(upstream(u));
   const legacy = loader.filter(isLegacy);
@@ -489,19 +551,20 @@ export function evidence(page, cfg) {
 }
 
 // A page that cannot be read as a storefront gets its final status here; a readable page returns null.
-export function unreadable(page) {
+export function unreadable(page, live) {
   const base = {http: page.http ?? null, finalUrl: page.finalUrl ?? null, via: page.via ?? 'direct', ms: page.ms ?? null, rendered: Boolean(page.rendered)};
   if (page.error) return {...base, status: page.blocked ? 'blocked' : 'error', reason: page.error};
   const html = page.html || '';
-  const shopMarker = /Shopify\.shop\s*=/.test(html);
+  const info = shopInfo(live ?? html), shopMarker = Boolean(info.shop);
   if ([402, 404, 410, 423].includes(page.http) && (UNAVAILABLE.test(html) || /^\s*\{\s*"errors"\s*:\s*"Not Found"\s*\}\s*$/.test(html) || (/\.myshopify\.com$/.test(hostOf(page.finalUrl)) && !shopMarker)))
     return {...base, status: 'unavailable', reason: STATUS.unavailable.help};
   if (page.http === 200 && !shopMarker && UNAVAILABLE.test(html.slice(0, 20000))) return {...base, status: 'unavailable', reason: STATUS.unavailable.help};
   if ([401, 403, 429, 503].includes(page.http) || (page.http === 200 && !shopMarker && CHALLENGE.test(html.slice(0, 20000)))) return {...base, status: 'blocked', reason: `The store answered HTTP ${page.http} to an automated request.`};
   if (page.http === 404 && shopMarker) return {...base, status: 'error', reason: `Page not found (HTTP 404) at ${pathOf(page.finalUrl)}. Check --path.`};
   if (page.http >= 400) return {...base, status: 'error', reason: `HTTP ${page.http}`};
-  if (/^(\/[a-z]{2}(-[a-z]{2,4})?)?\/password\/?$/.test(pathOf(page.finalUrl))) return {...base, status: 'locked', shop: shopInfo(html).shop, reason: 'Redirected to the storefront password page.'};
-  if (!shopInfo(html).shopify) return {...base, status: 'not-shopify', reason: /cdn\.shopify\.com/.test(html) ? 'Uses Shopify files but no Online Store theme, so this looks like a headless storefront. Script tags and app embeds do not run there.' : 'No Shopify Online Store theme on this page.'};
+  if (/^(\/[a-z]{2}(-[a-z]{2,4})?)?\/password\/?$/.test(pathOf(page.finalUrl))) return {...base, status: 'locked', shop: info.shop, reason: 'Redirected to the storefront password page.'};
+  if (info.conflict) return {...base, status: 'error', reason: 'This page contains different store or theme IDs. Check the published theme and run a fresh scan.'};
+  if (!info.shopify) return {...base, status: 'not-shopify', reason: /cdn\.shopify\.com/.test(html) ? 'Uses Shopify files but no Online Store theme, so this looks like a headless storefront. Script tags and app embeds do not run there.' : 'No Shopify Online Store theme on this page.'};
   return null;
 }
 
@@ -518,7 +581,7 @@ export function decide(ev, cfg) {
   if (legacy.length > 1) notes.push(`${legacy.length} matching script tags.`);
   if (!embed.length && ev.lookalikes?.length) notes.push(`Not counted as your embed: files with your --embed pattern in their name, loaded by another extension (${ev.lookalikes.join(', ')}). If that extension is yours, use its handle as --embed.`);
   if (!embed.length) for (const {sign, embed: value} of (ev.leads || []).slice(0, 3)) notes.push(`An app block on this page ${sign} and may be yours. ${value ? `If it is, add --embed ${value} and run again.` : 'If it is, the store already has your app block. Check it in the theme editor.'}`);
-  if (!embed.length && ev.inertAsset) notes.push('An extension file matched only in a comment, template or data block. Check whether it loads in a browser before changing the script tag.');
+  if (!embed.length && ev.inertAsset) notes.push('An extension file matched only in a comment, template, data block or inactive script. Check whether it loads in a browser before changing the script tag.');
   if (ev.loaderCount && !legacy.length && cfg.script.empty) notes.push('No --script pattern was given.');
   return {status, notes};
 }
@@ -526,17 +589,35 @@ export function decide(ev, cfg) {
 const shape = (page, ev, status, notes) => ({http: page.http ?? null, finalUrl: page.finalUrl ?? null, via: page.via ?? 'direct', ms: page.ms ?? null, rendered: Boolean(page.rendered), status, shop: ev.info.shop, theme: ev.info.theme, legacy: ev.legacy, embed: ev.embed, themeCode: ev.themeCode, leads: ev.embed.length ? [] : ev.leads.slice(0, 3), loaderCount: ev.loaderCount, notes, reason: STATUS[status].help});
 
 export function classify(page, cfg) {
-  const bad = unreadable(page);
+  const live = markup(page.html || '');
+  const bad = unreadable(page, live);
   if (bad) return bad;
-  const ev = evidence(page, cfg);
+  const ev = evidence(page, cfg, live);
   const {status, notes} = decide(ev, cfg);
   return shape(page, ev, status, notes);
 }
+
+// A publish or a cached page can expose two themes during one scan.
+// Missing IDs give no evidence of a switch. Names can be reused or edited.
+function differentStores(infos) {
+  return infos.some(info => info.conflict) || new Set(infos.map(info => info.shop).filter(Boolean)).size > 1;
+}
+function differentThemes(infos) {
+  const ids = infos.map(info => String(info.theme?.id ?? '').trim()).filter(Boolean);
+  return new Set(ids).size > 1;
+}
+const themeNote = 'The pages showed different theme IDs. Only the home page counts. Run a fresh scan once the same theme loads on both pages.';
 
 // Combines the home page and a product page: script tags load everywhere, while an embed or a
 // theme copy may only render on product templates.
 export function classifyPages(pages, cfg) {
   const evs = pages.map(p => evidence(p, cfg));
+  const infos = evs.map(e => e.info), mismatch = differentStores(infos);
+  if (mismatch || differentThemes(infos)) {
+    const home = classify(pages[0], cfg);
+    const note = mismatch ? 'The pages did not identify the same store. Only the home page counts.' : themeNote;
+    return coverage({...home, notes: [...(home.notes || []), note]}, 'product');
+  }
   const merged = {info: {shop: evs.map(e => e.info.shop).find(Boolean) || null, theme: evs.map(e => e.info.theme).find(Boolean) || null}, loaderCount: Math.max(...evs.map(e => e.loaderCount)), legacy: unique(evs.flatMap(e => e.legacy)), embed: unique(evs.flatMap(e => e.embed)), themeCode: unique(evs.flatMap(e => e.themeCode)), lookalikes: unique(evs.flatMap(e => e.lookalikes)), inertAsset: evs.some(e => e.inertAsset), leads: evs.flatMap(e => e.leads).filter((l, i, all) => all.findIndex(x => x.embed === l.embed && (l.embed || x.sign === l.sign)) === i)};
   const {status, notes} = decide(merged, cfg);
   return {...shape(pages.at(-1), merged, status, notes), ms: pages.reduce((s, p) => s + (p.ms || 0), 0), rendered: pages.some(p => p.rendered)};
@@ -573,13 +654,20 @@ export function checkScript(script) {
 async function readCapped(res) {
   if (!res.body) return '';
   const reader = res.body.getReader(); const chunks = []; let size = 0;
-  for (;;) {
-    const {done, value} = await reader.read();
-    if (done) break;
-    size += value.length; chunks.push(value);
-    if (size > MAX_HTML) { await reader.cancel(); break; }
-  }
-  return Buffer.concat(chunks).toString('utf8');
+  try {
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) return Buffer.concat(chunks, size).toString('utf8');
+      // Measure the decoded bytes. Content-Length can be absent or compressed.
+      // A prefix can hide an app embed, even if the store and loader are visible.
+      if (value.byteLength > MAX_HTML - size) {
+        try { await reader.cancel(); } catch { /* The size limit still applies. */ }
+        return null;
+      }
+      size += value.byteLength;
+      if (value.byteLength) chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
 }
 export function retryAfter(v) {
   if (!v) return null;
@@ -595,7 +683,9 @@ export async function fetchDirect(url, {timeout = 20000, fetchImpl = fetch} = {}
     const res = await fetchImpl(url, {redirect: 'follow', headers: {'user-agent': UA, accept: 'text/html,application/xhtml+xml', 'accept-language': 'en-US,en;q=0.8'}, signal: AbortSignal.timeout(timeout)});
     const type = res.headers.get('content-type') || '';
     const html = /html|json/i.test(type) || !type ? await readCapped(res) : (await res.body?.cancel(), '');
-    return {http: res.status, finalUrl: res.url || url, html, ms: Math.round(performance.now() - t0), via: 'direct', retryAfter: retryAfter(res.headers.get('retry-after'))};
+    const page = {http: res.status, finalUrl: res.url || url, ms: Math.round(performance.now() - t0), via: 'direct', retryAfter: retryAfter(res.headers.get('retry-after'))};
+    if (html === null) return {...page, code: 'PAGE_TOO_LARGE', error: 'The page exceeds the ' + MAX_HTML.toLocaleString('en-US') + '-byte limit. No partial HTML was checked.'};
+    return {...page, html};
   } catch (e) {
     const timedOut = e.name === 'TimeoutError' || e.name === 'AbortError';
     const code = e.cause?.code || e.code;
@@ -635,40 +725,66 @@ export async function fetchWithRetry(url, io = {}) {
     if (io.gate) await io.gate.wait();
     page = await fetchDirect(url, io);
     const retryable = page.http === 429 || page.http === 503 || (Boolean(page.error) && !FINAL_CODES.includes(page.code));
-    if (!retryable || attempt >= tries) return {...page, attempts: attempt + 1};
     const base = io.retryDelay ?? 4000;
     const wait = Math.min(60000, page.retryAfter != null ? page.retryAfter * 1000 : base * 2 ** attempt);
     if (page.http === 429 && io.gate) io.gate.hold(wait);
+    if (page.code === 'PAGE_TOO_LARGE' || !retryable || attempt >= tries) return {...page, attempts: attempt + 1};
     await sleep(wait);
   }
 }
 
 // Storefronts can redirect a product to another merchant or back to the home page.
 // A verified shop ID also lets a regional storefront use its own hostname.
-function sameShop(home, other, base) {
-  const a = shopInfo(home.html).shop, b = shopInfo(other.html).shop;
-  if (a && b) return a === b;
-  return hostOf(other.finalUrl || base) === hostOf(base);
+function sameShop(home, other, finalUrl, base) {
+  if (home.shop && other.shop) return home.shop === other.shop;
+  return hostOf(finalUrl || base) === hostOf(base);
 }
 
 export async function readProduct(home, base, fetchOne) {
   const skip = reason => ({note: `${reason}, so only the home page was checked.`});
-  let link = productLink(home.html, base);
-  if (!link) {
+  const store = shopInfo(home.html), seen = [store];
+  const conflict = (page, label) => {
+    const info = shopInfo(page.html);
+    seen.push(info);
+    if (!sameShop(store, info, page.finalUrl, base) || differentStores(seen)) return skip(label + ' opened a different store');
+    return differentThemes(seen) ? {note: themeNote} : null;
+  };
+  let links = productLinks(home.html, base, 2);
+  if (!links.length) {
     const all = await fetchOne(new URL('/collections/all', base).href);
     const bad = unreadable(all);
     if (bad) return skip(`No product link on the home page and /collections/all could not be read (${bad.reason})`);
-    if (!sameShop(home, all, base)) return skip('The collection opened a different store');
-    link = productLink(all.html, all.finalUrl || base);
+    const mismatch = conflict(all, 'The collection');
+    if (mismatch) return mismatch;
+    links = productLinks(all.html, all.finalUrl || base, 2);
   }
-  if (!link) return skip('No product link was found on the home page or /collections/all');
-  const product = await fetchOne(new URL(link, base).href);
-  const bad = unreadable(product);
-  if (bad) return skip(`The product page ${link} could not be read (${bad.reason})`);
-  if (!sameShop(home, product, base)) return skip(`The product link ${link} opened a different store`);
-  const path = product.finalUrl ? pathOf(product.finalUrl) : link;
-  if (!/\/products\/[^/]+\/?$/i.test(path)) return skip(`The link ${link} did not open a product page`);
-  return {product, path};
+  if (!links.length) return skip('No product link was found on the home page or /collections/all');
+  // A home page can keep linking to a deleted product, or to one that now redirects to
+  // a collection. Try one more product then. Any other failure, such as a rate limit, ends here.
+  let dead;
+  for (const link of links) {
+    const product = await fetchOne(new URL(link, base).href);
+    const bad = unreadable(product);
+    if (bad) {
+      dead = skip(`The product page ${link} could not be read (${bad.reason})`);
+      if (bad.status === 'error' && [404, 410].includes(product.http)) continue;
+      return dead;
+    }
+    const mismatch = conflict(product, 'The product link ' + link);
+    if (mismatch) return mismatch;
+    const path = product.finalUrl ? pathOf(product.finalUrl) : link;
+    if (/\/products\/[^/]+\/?$/i.test(path)) return {product, path};
+    dead = skip(`The link ${link} did not open a product page`);
+  }
+  return dead;
+}
+
+// Earlier reports and checkpoints kept the home verdict after a product failed.
+// Keep that evidence available without counting the store as fully scanned.
+export function coverage(row, page) {
+  if (page !== 'product' || row.checkedPage || !CHECKED.includes(row.status)) return row;
+  return {...row, homeStatus: row.status, status: 'home-only', activation: null,
+    reason: `Home page: ${STATUS[row.status].label}. The product page was not checked. Verify it before deciding whether this store needs an app embed.`};
 }
 
 export async function checkStore(target, cfg, io = {}) {
@@ -692,7 +808,7 @@ export async function checkStore(target, cfg, io = {}) {
     else result.notes = [...(result.notes || []), viaContext.error];
   }
   if (page.attempts > 1) result.notes = [...(result.notes || []), `Answered after ${page.attempts} attempts.`];
-  return result;
+  return coverage(result, cfg.page);
 }
 
 // Runs a bounded pool. `onResult` is awaited per store so callers can checkpoint.
@@ -724,19 +840,43 @@ export function markDuplicates(rows) {
   }
   for (const [shop, group] of byShop) {
     if (group.length < 2) continue;
-    const keep = group.find(r => CHECKED.includes(r.status)) || group[0];
+    const keep = group.find(r => CHECKED.includes(r.status)) || group.find(r => r.status === 'home-only') || group[0];
     for (const r of group) if (r !== keep) Object.assign(r, {status: 'duplicate', duplicateOf: keep.line, activation: null, reason: `Same store as line ${keep.line} (${keep.host}, ${shop}). Counted once.`});
   }
   return rows;
 }
 
-export function compare(rows, previous = []) {
-  const prior = new Map(previous.filter(p => p.host).map(p => [p.host, p]));
+// Compare only results from the same storefront and the same observations.
+function comparisonGap(p, r) {
+  if (!CHECKED.includes(p.status) || !CHECKED.includes(r.status)) return 'One or both scans were incomplete.';
+  if (p.shop && r.shop && p.shop !== r.shop) return 'The Shopify store ID changed.';
+  if ((p.checkedPage || null) !== (r.checkedPage || null)) return 'The two scans checked different product pages.';
+  if (p.finalUrl && r.finalUrl && (hostOf(p.finalUrl) !== hostOf(r.finalUrl) || pathOf(p.finalUrl) !== pathOf(r.finalUrl))) return 'The storefront redirected to a different page.';
+  if (Boolean(p.rendered) !== Boolean(r.rendered) || (p.via || 'direct') !== (r.via || 'direct')) return 'The scans used different ways to read the page.';
+  return null;
+}
+
+export function compare(rows, previous = [], verifyPrevious = null) {
+  const skipped = r => r.status === 'invalid' || r.status === 'duplicate';
+  const prior = new Map(previous.filter(p => p.host && !skipped(p)).map(p => [p.host, p]));
   for (const r of rows) {
+    delete r.previousStatus;
+    if (skipped(r)) { r.change = null; continue; }
     const p = r.host ? prior.get(r.host) : null;
     if (!p) { r.change = previous.length && r.host ? 'new' : null; continue; }
+    const gap = verifyPrevious && !verifyPrevious(p)
+      ? 'The earlier scan has missing or inconsistent evidence.'
+      : comparisonGap(p, r);
+    if (gap) {
+      r.change = 'not compared';
+      const hold = r.status === 'at-risk';
+      if (hold) r.activation = null;
+      const note = 'Not compared: ' + gap + (hold ? ' Check the store before contacting the merchant. No notice was created.' : '');
+      r.notes = unique([...(r.notes || []), note]);
+      continue;
+    }
     r.previousStatus = p.status;
-    const themeChanged = p.theme?.id && r.theme?.id && p.theme.id !== r.theme.id;
+    const themeChanged = p.theme?.id && r.theme?.id && String(p.theme.id) !== String(r.theme.id);
     if (p.status === r.status) r.change = themeChanged ? 'theme changed' : 'same';
     else if (['at-risk', 'double'].includes(p.status) && r.status === 'migrated') r.change = 'fixed';
     else if (p.status === 'migrated' && ['at-risk', 'double', 'absent'].includes(r.status)) r.change = themeChanged ? 'regressed after theme change' : 'regressed';
@@ -809,7 +949,11 @@ async function main() {
   const r = await checkStore(target, cfg, io);
   if (o.json) { console.log(JSON.stringify({tool: 'SwitchProof check', version: VERSION, url: target.url, ...r, label: STATUS[r.status].label}, null, 2)); if (STATUS[r.status].group === 'other') process.exitCode = 2; return; }
   console.log(`${target.url}${r.http ? `  HTTP ${r.http}` : ''}${r.finalUrl && r.finalUrl !== target.url ? `  (ended at ${r.finalUrl})` : ''}`);
-  if (STATUS[r.status].group === 'other') { console.log(`${STATUS[r.status].label}: ${r.reason}`); process.exitCode = 2; return; }
+  if (r.status === 'home-only') {
+    console.log('Home only: ' + STATUS[r.status].help);
+    process.exitCode = 2;
+    if (!discovery) { for (const note of r.notes || []) console.log('  ' + note); return; }
+  } else if (STATUS[r.status].group === 'other') { console.log(`${STATUS[r.status].label}: ${r.reason}`); process.exitCode = 2; return; }
   if (r.checkedPage) console.log(`Product page: ${r.checkedPage}`);
   console.log(`Store ID: ${r.shop || 'not shown'}   Live theme: ${r.theme ? `${r.theme.name} (${r.theme.id})` : 'not shown'}`);
   if (discovery) {

@@ -37,11 +37,11 @@ node check.mjs a-store-with-your-app.com --script cdn.yourapp.com/app.js --embed
 | Migrated | App embed only. |
 | Not detected | Neither. Try `--page product` if your app only loads on product pages. |
 
-When the store cannot be read, it says why: Unavailable (closed or paused store), Password page, Blocked (403, 429 or a bot check), No theme (not on Shopify, or a headless storefront where script tags never run) or Error (with the network or HTTP cause).
+When the store cannot be read, it says why: Unavailable (closed or paused store), Password page, Blocked (403, 429 or a bot check), No theme (not on Shopify, or a headless storefront where script tags never run) or Error (with the reason). Pages over 6,000,000 bytes after decompression are too large to check. The checker returns Home only if it can read the home page but cannot read the requested product page. It also returns Home only when the pages show different theme IDs during one scan. In either case it ignores the product page and exits with code 2. An oversized home page also exits with code 2.
 
 Options:
 
-- `--page product` also reads one product page, found from the home page or `/collections/all`. SwitchProof skips template placeholders and prefers a regular product to a gift card. If a product redirects to another shop or back to the home page, only the home page counts.
+- `--page product` also reads one product page, found from the home page or `/collections/all`. SwitchProof skips template placeholders and prefers a regular product to a gift card. If the product was deleted or redirects to another page of the same store, it tries one more product. If that one fails too, or the first opens another shop, only the home page counts.
 - A reference in a comment, template or JSON data block does not prove an extension is running. When that is the only match, check the page in a browser before removing a script tag.
 - If `--embed` finds nothing but an app block on the page names your script's host or your app, the verdict comes with a note and the value to add.
 - `--path /collections/all` reads a fixed path instead of the home page.

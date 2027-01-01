@@ -99,7 +99,8 @@ test('Product evidence must belong to the home store, even after a redirect', as
     const accepted = [];
     const fetchImpl = async url => url === root ? respond(home, 200, root) : respond(html, 200, destination);
     const r = await checkStore({url: root}, {...cfg, page: 'product'}, {fetchImpl, onCheckedPage: p => accepted.push(p.finalUrl)});
-    assert.equal(r.status, expected ? 'double' : 'at-risk', destination);
+    assert.equal(r.status, expected ? 'double' : 'home-only', destination);
+    if (!expected) assert.equal(r.homeStatus, 'at-risk');
     assert.deepEqual(accepted, expected ? [root,destination] : [root]);
     assert.equal(r.checkedPage, expected ? new URL(destination).pathname : undefined);
     if (!expected) assert.match(r.notes.join(' '), /only the home page/i);
@@ -112,7 +113,7 @@ test('A collection on a different shop cannot supply a product link', async () =
   const fetchImpl = async u => { requests.push(u); return respond(u === root ? page() : foreign, 200, u); };
   const result = await checkStore({url: root}, {...cfg, page:'product'}, {fetchImpl});
   assert.deepEqual(requests, [root,root+'collections/all']);
-  assert.equal(result.status, 'at-risk'); assert.match(result.notes.join(' '), /different store/i);
+  assert.equal(result.status, 'home-only'); assert.equal(result.homeStatus, 'at-risk'); assert.match(result.notes.join(' '), /different store/i);
 });
 
 test('Only live storefront markup counts as a theme copy or embed', () => {
@@ -272,4 +273,111 @@ test('Product metadata and eGift cards do not displace a regular product link', 
     assert.equal(productLink(gift,base),'/products/'+slug);
   }
   assert.equal(productLink('<a href=/products/gift-cardigan>'+regular,base),'/products/gift-cardigan');
+});
+
+test('A skipped classic fallback cannot hide a script-tag dependency', () => {
+  const url = 'https://cdn.widget.example/app.js';
+  const ext = 'https://cdn.shopify.com/extensions/abc/widget-kit-12/assets/app.js';
+  const rules = {script:matcher(['cdn.widget.example/app.js']), embed:matcher(['widget-kit'])};
+  const scan = body => classify(ok(head + body), rules);
+  const tag = (attrs, src) => '<script ' + attrs + ' src="' + src + '"></script>';
+  const inline = attrs => loader([url]).replace('<script>', '<script ' + attrs + '>');
+  for (const attrs of ['nomodule', 'NOMODULE="false"', 'type=text/javascript nomodule', 'language=VBScript',
+    'language="JavaScript "', 'type=" "', 'type=" module "', 'type="&#160;text/javascript"']) {
+    assert.deepEqual(loaderUrls(inline(attrs)), [], attrs);
+    assert.equal(scan(tag(attrs, url)).status, 'absent', attrs);
+    const r = scan(loader([url]) + tag(attrs, url) + tag(attrs, ext));
+    assert.equal(r.status, 'at-risk', attrs);
+    assert.deepEqual(r.embed, [], attrs);
+    assert.deepEqual(r.themeCode, [], attrs);
+    assert.match(r.notes.join(' '), /inactive script/, attrs);
+  }
+  for (const attrs of ['type=MoDuLe nomodule', 'language=JavaScript1.5', 'type="" language=VBScript',
+    'type=" text/javascript "', 'type="&#9;application/javascript&#9;"']) {
+    assert.deepEqual(loaderUrls(inline(attrs)), [url], attrs);
+    assert.equal(scan(tag(attrs, url)).status, 'theme-code', attrs);
+    assert.equal(scan(tag(attrs, ext)).status, 'migrated', attrs);
+  }
+  assert.equal(scan(tag('type=module', ext) + tag('nomodule', url)).status, 'migrated');
+});
+
+test('The free checker never classifies the first chunk of an oversized page', async () => {
+  const root = 'https://acme.example.com/';
+  for (const product of [false, true]) {
+    let calls = 0;
+    const result = await checkStore({url: root}, {...cfg, page: 'product'}, {retryDelay: 0, fetchImpl: async url => {
+      calls++;
+      if (product && url === root) return respond(page({links:'<a href="/products/tee">Tee</a>'}), 200, root);
+      const chunk = Buffer.alloc(6_000_001, 32); chunk.write(page());
+      return respond(new ReadableStream({start(c) { c.enqueue(chunk); c.enqueue(Buffer.from(page({embed:true}))); c.close(); }}), 200, url);
+    }});
+    assert.equal(calls, product ? 2 : 1); assert.equal(result.status, product ? 'home-only' : 'error');
+    assert.match([result.reason, ...(result.notes || [])].join(' '), /6,000,000-byte/);
+    if (product) assert.equal(result.homeStatus,'at-risk');
+  }
+});
+
+test('A product served under another theme is excluded from the verdict and discovery', async () => {
+  const home = 'https://acme.example.com/';
+  for (const id of ['2', '"1"', 'null']) {
+    const accepted = [], body = page({legacy: false, embed: true}).replace('"id":1', '"id":' + id);
+    const fetchImpl = async url => respond(url === home ? page({links: '<a href="/products/tee">Tee</a>'}) : body, 200, url);
+    const r = await checkStore({url: home}, {...cfg, page: 'product'}, {fetchImpl, onCheckedPage: p => accepted.push(p.finalUrl)});
+    assert.equal(r.status, id === '2' ? 'home-only' : 'double');
+    if (id === '2') {
+      assert.deepEqual(accepted, [home]); assert.deepEqual(r.embed, []); assert.equal(r.homeStatus, 'at-risk');
+      assert.match(r.notes.join(' '), /different theme IDs/);
+    } else assert.equal(accepted.length, 2);
+  }
+});
+
+test('A dead product link on the home page gets one more try', async () => {
+  const root = 'https://acme.example.com/';
+  const home = page({links: '<a href="/products/old">old</a><a href="/products/tee">tee</a><a href="/products/mug">mug</a>'});
+  const run = async old => {
+    const seen = [];
+    const fetchImpl = async u => { seen.push(u.replace(root, '/')); const [html, status, to] = u === root ? [home, 200] : u.endsWith('/old') ? old : [page({embed: true}), 200]; return respond(html, status, to || u); };
+    return {r: await checkStore({url: root}, {...cfg, page: 'product'}, {fetchImpl, retryDelay: 0}), seen};
+  };
+  for (const old of [[page(), 404], [page(), 200, root]]) {
+    const {r, seen} = await run(old);
+    assert.deepEqual(seen, ['/', '/products/old', '/products/tee']); assert.equal(r.status, 'double'); assert.equal(r.checkedPage, '/products/tee');
+  }
+  const refused = await run([page(), 403]);
+  assert.deepEqual(refused.seen, ['/', '/products/old']); assert.equal(refused.r.status, 'home-only');
+});
+
+test('A collection from a different theme cannot supply the product URL', async () => {
+  const home = 'https://acme.example.com/', seen = [];
+  const other = page({links: '<a href="/products/tee">Tee</a>'}).replace('"id":1', '"id":2');
+  const fetchImpl = async url => { seen.push(url); return respond(url === home ? page() : other, 200, url); };
+  const r = await checkStore({url: home}, {...cfg, page: 'product'}, {fetchImpl});
+  assert.deepEqual(seen, [home, home + 'collections/all']); assert.equal(r.status, 'home-only');
+  assert.match(r.notes.join(' '), /different theme IDs/);
+});
+
+test('A sample ID before the real header cannot change the store or theme', () => {
+  const example = head.replace('acme.', 'demo.').replace('"id":1', '"id":8');
+  for (const sample of [`<!--${example}-->`, `<template>${example}</template>`,
+    example.replace('<script>', '<script type="application/json">'), example.replace('<script>', '<script src="/other.js">')]) {
+    const r = classify(ok(sample + page()),cfg);
+    assert.equal(r.shop, 'acme.myshopify.com');
+    assert.equal(r.theme.id, 1);
+    assert.equal(classify(ok(sample),cfg).status,'not-shopify');
+  }
+});
+
+test('Competing inline shop IDs leave the verdict open', () => {
+  assert.equal(classify(ok(head + page()),cfg).status,'at-risk');
+  assert.equal(classify(ok(head.replace('acme.', 'other.') + page()),cfg).status,'error');
+});
+
+test('A common example cannot make another merchant’s product part of this scan', async () => {
+  const url='https://acme.example.com/';
+  const home=`<!--${head}-->`+page({links:'<a href="/products/tee">Tee</a>'}).replaceAll('acme.myshopify.com','cedar.myshopify.com');
+  const product=`<template>${head}</template>`+page({legacy:false,embed:true}).replaceAll('acme.myshopify.com','pine.myshopify.com');
+  const r=await checkStore({url},{...cfg,page:'product'},{fetchImpl:async u=>respond(u===url?home:product,200,u),retries:0});
+  assert.equal(r.status,'home-only');
+  assert.equal(r.shop,'cedar.myshopify.com');
+  assert.equal(r.checkedPage,undefined);
 });
